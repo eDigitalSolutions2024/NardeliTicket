@@ -1,8 +1,11 @@
 // src/pages/SeatSelectionPage.tsx
-import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { getEvent, fetchBlockedSeats } from "../api/events"; // 👈 precios y nombre desde Mongo
-import { buildTables, TABLE_W,TABLE_H, TABLE_R, numToLetter, type TableGeom, } from "../layout/salonLayout";
+import { TABLE_R } from "../layout/salonLayout";
+import { fetchLayout } from "../api/layouts";
+import { buildSeatMap, originalSeatMap, type SeatMap } from "../layout/layoutModel";
+import { StageShape } from "../components/LayoutsTab";
 
 const SALON_IMG = "/salon_blueprint.jpg"; // ruta en /public
 
@@ -27,6 +30,7 @@ export type EventLayout = {
   feePct?: number;
   disabledTables?: string[];
   disabledSeats?: string [];
+  map: SeatMap;
 };
 
 function ModalImage({
@@ -103,6 +107,10 @@ async function fetchAvailability(eventId: string, eventName?: string): Promise<E
   const rawDisabled = (ev as any).disabledTables ?? (ev as any).disbledTables ?? [];
   const rawDisabledSeats = (ev as any).disabledSeats ?? (ev as any).disabledSeats ?? [];
 
+  // Plano del evento (null = salón original)
+  const map = ev.layoutId ? buildSeatMap(await fetchLayout(ev.layoutId)) : originalSeatMap();
+  const tablesOf = (zone: "VIP" | "ORO"): TableNode[] => map.tables.filter((t) => t.zoneId === zone);
+
 
     console.log("Evento desde backend", ev);
     console.log("Mesas deshabilitadas desde backend", rawDisabled);
@@ -121,7 +129,7 @@ async function fetchAvailability(eventId: string, eventName?: string): Promise<E
           color: "#1e62ff",
           price: Number(ev.pricing?.vip ?? 0),
           selectionMode: "seat",
-          tables: [],
+          tables: tablesOf("VIP"),
         },
         {
           id: "ORO",
@@ -129,9 +137,10 @@ async function fetchAvailability(eventId: string, eventName?: string): Promise<E
           color: "#d4af37",
           price: Number(ev.pricing?.oro ?? 0),
           selectionMode: "seat",
-          tables: [],
+          tables: tablesOf("ORO"),
         },
       ],
+      map,
       disabledTables: rawDisabled,   // 👈 aquí
       disabledSeats: rawDisabledSeats,
     };
@@ -188,43 +197,31 @@ function SeatDot({
 
 
 function SeatMapSVG({
+  map,
   selected,
   onlyAvailable,
   onToggle,
-  onReady,
   blockedKeys,
   disabledTables,
   disabledSeatKeys,
   isMobile,
 }: {
+  map: SeatMap;
   selected: Record<string, string[]>;
   onlyAvailable: boolean;
   onToggle: (tableId: string, seatId: string) => void;
-  onReady: (tables: TableGeom[]) => void;
   onPreview: () => void;
   blockedKeys?: Set<string>;
   disabledTables?: Set<string>;
   disabledSeatKeys?: Set<string>;
   isMobile?: boolean;
 }) {
-  const tables = useMemo<TableGeom[]>(() => buildTables(), []);
-
-  const baseView = isMobile
-    ? {
-        scale: 1.30,                // un poco más pequeño para que quepa completo
-        offset: { x: 450, y: 0 } // mueve todo un poco hacia la derecha y arriba
-      }
-    : {
-        scale: 1,
-        offset: { x: 450, y: 0 }
-      };
+  const { tables } = map;
 
   // Pan/Zoom
-  const [scale, setScale] = useState(baseView.scale);
-  const [offset, setOffset] = useState(baseView.offset);
+  const [scale, setScale] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<null | { x: number; y: number }>(null);
-
-  useEffect(() => onReady(tables), [tables, onReady]);
 
   const onWheel = (e: React.WheelEvent<SVGSVGElement>) => {
     e.preventDefault();
@@ -256,7 +253,7 @@ function SeatMapSVG({
         }}
       >
         <svg
-          viewBox="300 -30 2600 2750"
+          viewBox={map.viewBox}
           style={{
             width: "100%",
             height: isMobile ? 520 : 1000, // 👉 más compacto en cel
@@ -268,27 +265,7 @@ function SeatMapSVG({
           onMouseMove={onMouseMove}
         >
           <g transform={`translate(${offset.x} ${offset.y}) scale(${scale})`}>
-            {/* Stage */}
-            <g transform="translate(-80, 750)">
-              <rect
-                x="-100"
-                y="-190"
-                width="250"
-                height="830"
-                fill="#ffffffff"
-                rx="10"
-              />
-              <text
-                x="-150"
-                y="10"
-                fill="#000000ff"
-                fontSize="90"
-                textAnchor="middle"
-                transform="rotate(-90 44,0)"
-              >
-                ESCENARIO
-              </text>
-            </g>
+            <StageShape stage={map.stage} />
 
             {tables.map((t) => {
               const isTableDisabled = disabledTables?.has(t.id) ?? false;
@@ -300,10 +277,10 @@ function SeatMapSVG({
                     <g style={{ pointerEvents: "none" }}>
                       {/* pinta como disabled si aplica */}
                       <rect
-                        x={t.cx - TABLE_W / 2}
-                        y={t.cy - TABLE_H / 2}
-                        width={TABLE_W}
-                        height={TABLE_H}
+                        x={t.cx - t.w / 2}
+                        y={t.cy - t.h / 2}
+                        width={t.w}
+                        height={t.h}
                         rx={TABLE_R}
                         ry={TABLE_R}
                         fill={isTableDisabled ? "#111827" : "#e9eef7"}
@@ -324,11 +301,7 @@ function SeatMapSVG({
                         fill={isTableDisabled ? "#fca5a5" : "#334155"}
                         style={{ fontWeight: 900, letterSpacing: 0.6 }}
                       >
-                        {(() => {
-                          const [zone, numStr] = t.id.split("-");
-                          const num = parseInt(numStr, 10);
-                          return !isNaN(num) && num >= 1 ? `${zone}-${numToLetter(num)}` : t.id;
-                        })()}
+                        {t.label}
                       </text>
                     </g>
 
@@ -424,6 +397,7 @@ export default function SeatSelectionPage() {
   }, [sessionDate, id, navigate]);
 
   const eventId = id ?? "unknown";
+  const [loadError, setLoadError] = useState(false);
 
   const [layout, setLayout] = useState<EventLayout | null>(null);
   const [onlyAvailable, setOnlyAvailable] = useState(true);
@@ -449,7 +423,12 @@ export default function SeatSelectionPage() {
 
   // 2) layout + disabledTables desde el evento
   useEffect(() => {
-    fetchAvailability(eventId, eventName).then(setLayout);
+    fetchAvailability(eventId, eventName)
+      .then(setLayout)
+      .catch((e) => {
+        console.error(e);
+        setLoadError(true);
+      });
   }, [eventId, eventName]);
 
   // Persistencia
@@ -460,32 +439,6 @@ export default function SeatSelectionPage() {
   useEffect(() => {
     sessionStorage.setItem(`NT_SEL_${eventId}`, JSON.stringify(selected));
   }, [eventId, selected]);
-
-  // Inyectar mesas al layout
-  //type TableGeomLocal = TableGeom; // solo para tipado local
-  const injectTablesIntoLayout = useCallback((tables: TableGeom[]) => {
-    setLayout((prev) => {
-      if (!prev) return prev;
-      const clone: EventLayout = JSON.parse(JSON.stringify(prev));
-      const vip = tables.filter((t) => t.zoneId === "VIP");
-      const oro = tables.filter((t) => t.zoneId === "ORO");
-      const vipZone = clone.zones.find((z) => z.id === "VIP")!;
-      const oroZone = clone.zones.find((z) => z.id === "ORO")!;
-      vipZone.tables = vip.map((t) => ({
-        id: t.id,
-        name: t.name,
-        capacity: t.capacity,
-        seats: t.seats.map((s) => ({ id: s.id, label: s.label, status: s.status })),
-      }));
-      oroZone.tables = oro.map((t) => ({
-        id: t.id,
-        name: t.name,
-        capacity: t.capacity,
-        seats: t.seats.map((s) => ({ id: s.id, label: s.label, status: s.status })),
-      }));
-      return clone;
-    });
-  }, []);
 
   // Índices auxiliares
   const priceByTable: Record<string, number> = useMemo(() => {
@@ -602,7 +555,7 @@ export default function SeatSelectionPage() {
       // Filtra sillas que ahora estén deshabilitadas o bloqueadas
       const filtered = seatIds.filter((seatId) => {
         const key = `${tableId}:${seatId}`;
-        return !disabledSeatKeysSet.has(key) && !blockedKeys.has(key);
+        return key in seatLabelByKey && !disabledSeatKeysSet.has(key) && !blockedKeys.has(key);
       });
 
       if (filtered.length !== seatIds.length) changed = true;
@@ -611,7 +564,7 @@ export default function SeatSelectionPage() {
 
     return changed ? next : prev;
   });
-}, [layout, disabledTablesSet, disabledSeatKeysSet, blockedKeys]);
+}, [layout, disabledTablesSet, disabledSeatKeysSet, blockedKeys, seatLabelByKey]);
 
 
   const maxReached =
@@ -630,10 +583,8 @@ export default function SeatSelectionPage() {
     setSelected({});
   }
 
+  if (loadError) return <div style={{ padding: 24 }}>No se pudo cargar el plano del evento.</div>;
   if (!layout) return <div style={{ padding: 24 }}>Cargando disposición del evento…</div>;
-
-if (!layout)
-  return <div style={{ padding: 24 }}>Cargando disposición del evento…</div>;
 
 return (
   <div
@@ -700,10 +651,10 @@ return (
       </header>
 
       <SeatMapSVG
+        map={layout.map}
         selected={selected}
         onlyAvailable={onlyAvailable}
         onToggle={handleToggleFromMap}
-        onReady={injectTablesIntoLayout}
         onPreview={() => setShowPreview(true)}
         blockedKeys={blockedKeys}
         disabledTables={disabledTablesSet}

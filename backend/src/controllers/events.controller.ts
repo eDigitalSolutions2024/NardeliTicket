@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { Event } from "../models/Event";
 import SeatHold from "../models/SeatHold";
+import { eventsHaveSales } from "../utils/layouts";
 
 /**
  * Normaliza la config de admisión general.
@@ -75,6 +76,7 @@ export async function createEvent(req: Request, res: Response) {
       disabledSeats,
       admissionType,        // ⬅️ NUEVO: "seated" | "general"
       generalAdmission,     // ⬅️ NUEVO: { price, capacity }
+      layoutId,
     } = req.body || {};
 
     if (!title || !venue || !city || !imageUrl) {
@@ -118,6 +120,7 @@ export async function createEvent(req: Request, res: Response) {
       disabledSeats: normalizedDisabledSeats,
       admissionType: normalizedAdmissionType,
       generalAdmission: normalizedGeneral,
+      layoutId: layoutId ? String(layoutId) : null,
     });
 
     res.status(201).json(ev);
@@ -141,6 +144,7 @@ export async function updateEvent(req: Request, res: Response) {
       disabledSeats,
       admissionType,            // ⬅️ NUEVO
       generalAdmission,         // ⬅️ NUEVO
+      layoutId,
     } = req.body || {};
 
     const update: any = {};
@@ -183,6 +187,17 @@ export async function updateEvent(req: Request, res: Response) {
       update.generalAdmission = normalizeGeneralAdmission(generalAdmission);
     }
 
+    // Cambiar de plano dejaría huérfanos los asientos ya vendidos
+    if (layoutId !== undefined) {
+      const current = await Event.findById(id).select("layoutId").lean();
+      const next = layoutId ? String(layoutId) : null;
+      if (current && (current.layoutId ?? null) !== next) {
+        if (await eventsHaveSales([String(id)])) {
+          return res.status(409).json({ error: "No se puede cambiar el layout: el evento ya tiene ventas." });
+        }
+        update.layoutId = next;
+      }
+    }
 
     const ev = await Event.findByIdAndUpdate(id, update, { new: true, runValidators: true, upsert: false });
     if (!ev) return res.status(404).json({ error: "Event not found" });

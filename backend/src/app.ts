@@ -12,6 +12,7 @@ import webhookRoutes from "./routes/webhooks.routes";
 import whatsappRoutes from "./routes/whatsapp.routes";
 import adminSalesRoutes from "./routes/admin.sales.routes";
 import accountRoutes from "./routes/account.routes";
+import layoutsRouter from "./routes/layouts.routes";
 const app = express();
 
 // 👇 añade esta línea
@@ -46,6 +47,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use("/api/auth", authRouter);
 app.use("/api/checkout", checkoutRoutes);
 app.use("/api/events", eventsRouter);
+app.use("/api/layouts", layoutsRouter);
 app.use("/api/admin", adminSalesRoutes);
 app.use("/api/whatsapp", whatsappRoutes);
 app.use("/api/account", accountRoutes);

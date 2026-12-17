@@ -4,7 +4,10 @@ import { createEvent, deleteEvent, fetchEvents, updateEvent } from "../api/event
 import type { EventItem, EventSession, EventStatus } from "../types/Event";
 import { fetchSales, type TicketSale, type SalesQuery } from "../api/admin";
 import { api } from "../api/client";
-import { buildTables, TABLE_W, TABLE_H, TABLE_R, numToLetter, type TableGeom } from "../layout/salonLayout";
+import { TABLE_R } from "../layout/salonLayout";
+import { fetchLayouts } from "../api/layouts";
+import { buildSeatMap, originalSeatMap, type LayoutDef, type SeatMap } from "../layout/layoutModel";
+import LayoutsTab, { StageShape } from "../components/LayoutsTab";
 import "../CSS/adminDashboard.css";
 
 /* ==== helpers UI ==== */
@@ -44,6 +47,7 @@ const emptyForm: FormState = {
   pricing: { vip: 0, oro: 0 },
   disabledTables: [],
   disabledSeats: [],
+  layoutId: null,
   admissionType: "seated",
   generalAdmission: { price: 0, capacity: null },
 };
@@ -93,7 +97,8 @@ function nextFuture(sessions: EventSession[]): string | null {
 }
 
 export default function AdminDashboard() {
-  const [activeTab, setActiveTab] = useState<"events" | "sales">("events");
+  const [activeTab, setActiveTab] = useState<"events" | "layouts" | "sales">("events");
+  const [layouts, setLayouts] = useState<LayoutDef[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -113,7 +118,21 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     loadEvents();
+    loadLayouts();
   }, []);
+
+  async function loadLayouts() {
+    try {
+      setLayouts(await fetchLayouts());
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  const formMap: SeatMap = useMemo(() => {
+    const custom = layouts.find((l) => l.id === form.layoutId);
+    return custom ? buildSeatMap(custom) : originalSeatMap();
+  }, [layouts, form.layoutId]);
 
   async function loadEvents() {
     setLoading(true);
@@ -241,9 +260,9 @@ function addSessionFromInput() {
       setSessionInput("");
       setImageFile(null);
       window.scrollTo({ top: 0, behavior: "smooth" });
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      alert("Error al guardar el evento.");
+      alert(err?.response?.data?.error ?? "Error al guardar el evento.");
     } finally {
       setSaving(false);
     }
@@ -264,6 +283,7 @@ function addSessionFromInput() {
       pricing: { vip: ev.pricing?.vip ?? 0, oro: ev.pricing?.oro ?? 0 },
       disabledTables: ev.disabledTables ?? [],
       disabledSeats: (ev as any).disabledSeats ?? [],
+      layoutId: ev.layoutId ?? null,
       admissionType: ev.admissionType ?? "seated",
       generalAdmission: {
         price: ev.generalAdmission?.price ?? 0,
@@ -344,6 +364,12 @@ function addSessionFromInput() {
           onClick={() => setActiveTab("events")}
         >
           Eventos
+        </button>
+        <button
+          className={`tab ${activeTab === "layouts" ? "active" : ""}`}
+          onClick={() => setActiveTab("layouts")}
+        >
+          Layouts
         </button>
         <button
           className={`tab ${activeTab === "sales" ? "active" : ""}`}
@@ -594,6 +620,26 @@ function addSessionFromInput() {
                 </span>
               </div>
               <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <select
+                  aria-label="Layout del evento"
+                  value={form.layoutId ?? ""}
+                  onChange={(e) =>
+                    // las mesas deshabilitadas pertenecen al plano anterior
+                    setForm((f) => ({
+                      ...f,
+                      layoutId: e.target.value || null,
+                      disabledTables: [],
+                      disabledSeats: [],
+                    }))
+                  }
+                >
+                  <option value="">Salón original</option>
+                  {layouts.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="button"
                   className="btn-layout"
@@ -803,6 +849,7 @@ function addSessionFromInput() {
 
           {showLayoutModal && (
             <LayoutEditorModal
+              map={formMap}
               disabledTables={form.disabledTables ?? []}
               disabledSeats={form.disabledSeats ?? []}
               onChange={(next) => {
@@ -813,6 +860,8 @@ function addSessionFromInput() {
             />
           )}
         </>
+      ) : activeTab === "layouts" ? (
+        <LayoutsTab layouts={layouts} onChanged={loadLayouts} />
       ) : (
         <SalesTab events={events} />
       )}
@@ -1158,6 +1207,7 @@ function SalesTab({ events }: { events: EventItem[] }) {
 }
 
 type LayoutEditorModalProps = {
+  map: SeatMap;
   disabledTables: string[];
   disabledSeats: string[];
   onChange: (next: { disabledTables: string[]; disabledSeats: string[] }) => void;
@@ -1165,79 +1215,13 @@ type LayoutEditorModalProps = {
 };
 
 function LayoutEditorModal({
+  map,
   disabledTables,
   disabledSeats,
   onChange,
   onClose,
 }: LayoutEditorModalProps) {
-  type LayoutTable = {
-    id: string;
-    zoneId: "VIP" | "ORO";
-    cx: number;
-    cy: number;
-    label: string;
-  };
-
-
-
-const tables: LayoutTable[] = useMemo(() => {
-  // Geometría real del salón
-  const geom: TableGeom[] = buildTables();
-
-  // 🔴 Filtramos las mesas que mandaste al infinito (ORO-24, ORO-25, etc.)
-  const filtered = geom.filter(
-    (t) =>
-      Math.abs(t.cx) < 5000 &&
-      Math.abs(t.cy) < 5000 &&
-      !["ORO-24", "ORO-25", "VIP-15"].includes(t.id) // si quieres ocultarlas también del admin
-  );
-
-  return filtered.map((t) => {
-    const [zone, numStr] = t.id.split("-");
-    const num = parseInt(numStr || "1", 10) || 1;
-    const letter = numToLetter(num); // A, B, C...
-
-    return {
-      id: t.id,
-      zoneId: t.zoneId,
-      cx: t.cx,
-      cy: t.cy,
-      label: `${zone}-${letter}`, // VIP-A, ORO-K, etc.
-    };
-  });
-}, []);
-
-// Escala solo para el modal de admin
-const TABLE_SCALE = 1.3; // prueba 1.3, 1.4 o lo que te guste
-const TABLE_W_MODAL = TABLE_W * TABLE_SCALE;
-const TABLE_H_MODAL = TABLE_H * TABLE_SCALE;
-const TABLE_R_MODAL = TABLE_R * TABLE_SCALE;
-
-
-  const layoutViewBox = useMemo(() => {
-    if (!tables.length) return "0 0 3000 1600";
-
-    const padX = 80;
-    const padY = 80;
-
-    const xs = tables.map((t) => t.cx);
-    const ys = tables.map((t) => t.cy);
-
-    const minX = Math.min(...xs) - TABLE_W / 2 - padX;
-    const maxX = Math.max(...xs) + TABLE_W / 2 + padX;
-    const minY = Math.min(...ys) - TABLE_H / 2 - padY;
-    const maxY = Math.max(...ys) + TABLE_H / 2 + padY;
-
-    let width = maxX - minX;
-    let height = maxY - minY;
-
-    if (width <= 0) width = 1;
-    if (height <= 0) height = 1;
-
-    return `${minX} ${minY} ${width} ${height}`;
-
-  }, [tables]);
-
+  const { tables } = map;
 
   const [mode, setMode] = useState<"tables" | "seats">("tables");
 
@@ -1380,16 +1364,10 @@ const toggleSeat = (tableId: string, seatId: string) => {
 
         <div style={{ padding: 12, flex: 1, overflow: "auto" }}>
           <svg
-            viewBox={layoutViewBox}
+            viewBox={map.viewBox}
             style={{ width: "100%", maxHeight: 600 }}
           >
-            {/* Stage */}
-            <g transform="translate(-80, 750)">
-            <rect x="-100" y="-190" width="250" height="830" fill="#ffffffff" rx="10" />
-            <text x="-150" y="10" fill="#000000ff" fontSize="90" textAnchor="middle" transform="rotate(-90 44,0)">
-              ESCENARIO
-            </text>
-          </g>
+            <StageShape stage={map.stage} />
             {/* Mesas */}
             {tables.map((t) => {
               const isTableDisabled = localDisabledTables.has(t.id);
@@ -1403,12 +1381,12 @@ const toggleSeat = (tableId: string, seatId: string) => {
                     style={{ cursor: mode === "tables" ? "pointer" : "default" }}
                   >
                     <rect
-                      x={t.cx - TABLE_W_MODAL / 2}
-                      y={t.cy - TABLE_H_MODAL / 2}
-                      width={TABLE_W_MODAL}
-                      height={TABLE_H_MODAL}
-                      rx={TABLE_R_MODAL}
-                      ry={TABLE_R_MODAL}
+                      x={t.cx - t.w / 2}
+                      y={t.cy - t.h / 2}
+                      width={t.w}
+                      height={t.h}
+                      rx={TABLE_R}
+                      ry={TABLE_R}
                       fill={isTableDisabled ? "#1a102f" : "#24183d"}
                       stroke={isTableDisabled ? "#ef4444" : strokeBase}
                       strokeWidth={isTableDisabled ? 6 : 3}
@@ -1417,7 +1395,7 @@ const toggleSeat = (tableId: string, seatId: string) => {
                     <text
                       x={t.cx}
                       y={t.cy + 10}
-                      fontSize={30 * TABLE_SCALE}
+                      fontSize={34}
                       textAnchor="middle"
                       fill={isTableDisabled ? "#fca5a5" : "#f3effd"}
                       style={{ pointerEvents: "none", fontWeight: 900, letterSpacing: 0.6 }}
@@ -1429,11 +1407,7 @@ const toggleSeat = (tableId: string, seatId: string) => {
                   {/* Sillas (solo en modo seats) */}
                   {mode === "seats" &&
                     (() => {
-                      // Necesitamos la mesa completa con seats reales
-                      const full = buildTables().find((x) => x.id === t.id);
-                      if (!full) return null;
-
-                      return full.seats.map((s) => {
+                      return t.seats.map((s) => {
                         const key = `${t.id}:${s.id}`;
                         const isSeatDisabled = localDisabledSeats.has(key);
 

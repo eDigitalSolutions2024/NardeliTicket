@@ -60,6 +60,7 @@ const mapToEventItem = (d: any): EventItem => ({
   },
   disabledTables: Array.isArray(d.disabledTables) ? d.disabledTables : [], // 👈 NUEVO
   disabledSeats : Array.isArray(d.disabledSeats) ? d.disabledSeats : [],
+  layoutId: d.layoutId ?? null,
   admissionType: d.admissionType === "general" ? "general" : "seated",
   generalAdmission: {
     price: d.generalAdmission?.price ?? 0,
@@ -83,6 +84,7 @@ function toCreateBody(p: Partial<EventItem>) {
     sessions: (p.sessions ?? []).map((s) => ({ date: s.date })),
     status: p.status,
     featured: p.featured,
+    layoutId: p.layoutId ?? null,
   };
 
   if (p.pricing) {
@@ -146,6 +148,8 @@ function toUpdateBody(p: Partial<EventItem>) {
   if (p.disabledSeats !== undefined) {
     body.disabledSeats = p.disabledSeats;
   }
+
+  if (p.layoutId !== undefined) body.layoutId = p.layoutId;
 
   // 👇 Admisión general
   if (p.admissionType !== undefined) {

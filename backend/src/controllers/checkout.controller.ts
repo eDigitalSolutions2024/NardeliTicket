@@ -16,6 +16,7 @@ import {
 import { printNardeliTicket, NardeliTicketPayload } from "../utils/zebraPrinter";
 import { numToLetter, tableLabelFromTableId } from "../utils/seatLabel";
 import { fulfillPaidOrder } from "../utils/fulfillOrder";
+import { tableLabelsForEvent } from "../utils/layouts";
 import { nanoid } from "nanoid";
 
 
@@ -467,6 +468,9 @@ export const createCheckout = async (req: Request & { user?: any }, res: Respons
         .json({ error: "invalid_payment_method", message: "Método de pago inválido" });
     }
 
+    // Etiquetas del plano personalizado (null = salón original, usa letras)
+    const customLabels = await tableLabelsForEvent(eventDoc);
+
     // ----------------------------------------------------------------
     // CASO 1: TARJETA / STRIPE
     // ----------------------------------------------------------------
@@ -560,9 +564,9 @@ const holdDocs = items.flatMap((it: any) =>
     // tableLabel: "VIP-01" -> "VIP-A" / "ORO-18" -> "ORO-R"
     const num = parseInt(String(it.tableId).split("-")[1] || "0", 10);
     const tableLetter = Number.isFinite(num) && num > 0 ? numToLetter(num) : undefined;
-    const tableLabel = tableLetter
-      ? `${String(it.zoneId).toUpperCase()}-${tableLetter}`
-      : undefined;
+    const tableLabel =
+      customLabels?.get(String(it.tableId)) ??
+      (tableLetter ? `${String(it.zoneId).toUpperCase()}-${tableLetter}` : undefined);
 
     return {
       eventId,
@@ -668,10 +672,10 @@ if (holdDocs.length) {
         const tableSet = new Set<string>();
         const seatLabels: string[] = [];
         for (const it of items as any[]) {
-          if (it.tableId) tableSet.add(String(it.tableId));
-          for (const s of it.seatIds || []) {
-            seatLabels.push(String(s));
-          }
+          if (it.tableId) tableSet.add(customLabels?.get(String(it.tableId)) ?? String(it.tableId));
+          (it.seatIds || []).forEach((s: string, idx: number) => {
+            seatLabels.push(String((customLabels && it.seatLabels?.[idx]) || s));
+          });
         }
         const tableLabel = Array.from(tableSet).join(", ");
 
@@ -716,7 +720,9 @@ if (holdDocs.length) {
           // opción 1 (recomendada): calcular tableLabel desde tableId "ORO-18" => "R"
           const num = parseInt(String(it.tableId).split("-")[1] || "0", 10);
           const tableLetter = Number.isFinite(num) && num > 0 ? numToLetter(num) : undefined;
-          const tableLabel = tableLetter ? `${String(it.zoneId).toUpperCase()}-${tableLetter}` : undefined;
+          const tableLabel =
+            customLabels?.get(String(it.tableId)) ??
+            (tableLetter ? `${String(it.zoneId).toUpperCase()}-${tableLetter}` : undefined);
 
           return {
             eventId,

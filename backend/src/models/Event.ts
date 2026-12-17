@@ -55,6 +55,8 @@ const EventSchema = new Schema(
     pricing: { type: PricingSchema, default: () => ({ vip: 0, oro: 0 }) },
     pricingCents: { type: PricingCentsSchema, default: () => ({ vip: 0, oro: 0}) },
     layoutVersion: { type: Number, default: 1 },
+    // null => salón original (plano fijo del frontend)
+    layoutId: { type: String, default: null },
     disabledTables: {
       type: [String],
       default: [],

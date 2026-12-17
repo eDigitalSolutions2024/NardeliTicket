@@ -32,6 +32,7 @@ export interface EventItem {
   createdAt?: string;
   disabledTables?: string[];
   disabledSeats?: string[];
+  layoutId?: string | null;
   admissionType?: AdmissionType;
   generalAdmission?: GeneralAdmission;
 }

@@ -4,6 +4,7 @@ import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import morgan from "morgan";
+import helmet from "helmet";
 
 import eventsRouter from "./routes/events.routes";
 import authRouter from "./routes/auth.routes";
@@ -17,6 +18,15 @@ const app = express();
 
 // 👇 añade esta línea
 app.set("trust proxy", 1);
+
+/** 0) Cabeceras de seguridad */
+app.use(
+  helmet({
+    contentSecurityPolicy: false, // la política del sitio va en nginx
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    frameguard: false,
+  })
+);
 
 /** 1) CORS — origen del frontend (separado de PUBLIC_URL que es del backend) */
 const FRONT =
@@ -63,7 +73,8 @@ app.use(
       }
       res.setHeader("Access-Control-Allow-Origin", "*");
       res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-      res.setHeader("Cache-Control", "public, max-age=3600");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
     },
   })
 );
@@ -76,5 +87,11 @@ app.use(
 
 /** 8) Healthcheck */
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+/** 9) Errores sin detalles internos */
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error(err);
+  res.status(err?.status || err?.statusCode || 500).json({ error: "request_failed" });
+});
 
 export default app;

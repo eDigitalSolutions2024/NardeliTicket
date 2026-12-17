@@ -8,9 +8,9 @@
   display: grid;
   place-items: center;
   background:
-    radial-gradient(1200px 700px at 50% 18%, #1e1140 0%, transparent 60%),
-    radial-gradient(900px 600px at 15% 90%, #160c2e 0%, transparent 55%),
-    linear-gradient(180deg, #080510 0%, #0d0820 55%, #080512 100%);
+    radial-gradient(1200px 700px at 50% 18%, #432f7d 0%, transparent 60%),
+    radial-gradient(900px 600px at 15% 90%, #372663 0%, transparent 55%),
+    linear-gradient(180deg, #231a40 0%, #2a2054 55%, #231a43 100%);
   color: var(--color-on-dark);
   cursor: default;
 }

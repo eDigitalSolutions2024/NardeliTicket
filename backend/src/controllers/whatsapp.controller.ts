@@ -2,6 +2,8 @@
 import { Request, Response } from "express";
 import Order from "../models/Order";
 import SeatHold from "../models/SeatHold";
+import { isValidObjectId } from "mongoose";
+import { canAccessOrder } from "../utils/security";
 import {
   ensureTicketPdf,
   ticketFilePath,
@@ -29,7 +31,7 @@ async function resolveOrderAndSeatForTicket(ticketId: string) {
     (await Order.findOne({ "tickets.ticketId": ticketId }).lean()) ||
     // 2) Intento vía SeatHold (sold) -> orderId
     (async () => {
-      const sh = await SeatHold.findById(ticketId).lean();
+      const sh = isValidObjectId(ticketId) ? await SeatHold.findById(ticketId).lean() : null;
       if (!sh?.orderId) return null;
       return Order.findById(sh.orderId).lean();
     })();
@@ -52,7 +54,7 @@ async function resolveOrderAndSeatForTicket(ticketId: string) {
       seatId: fromTickets.seatId,
     };
   } else {
-    const sh = await SeatHold.findById(ticketId).lean();
+    const sh = isValidObjectId(ticketId) ? await SeatHold.findById(ticketId).lean() : null;
     if (sh) {
       seat = {
         zoneId: sh.zoneId,      // puede venir undefined y está bien si no usas zonas
@@ -70,26 +72,27 @@ async function resolveOrderAndSeatForTicket(ticketId: string) {
  */
 export const sendTicketsController = async (req: Request, res: Response) => {
   try {
-    const { phone, ticketIds, orderId, introMessage } = req.body || {};
+    const phone = String(req.body?.phone ?? "").replace(/[^\d+]/g, "");
+    const ids: string[] = Array.isArray(req.body?.ticketIds) ? req.body.ticketIds.map(String) : [];
 
-    if (!phone) {
-      return res.status(400).json({ ok: false, error: "phone es requerido" });
+    if (!/^\+?\d{10,15}$/.test(phone)) {
+      return res.status(400).json({ ok: false, error: "Número de teléfono inválido" });
     }
-    if ((!ticketIds || !Array.isArray(ticketIds) || ticketIds.length === 0) && !orderId) {
-      return res
-        .status(400)
-        .json({ ok: false, error: "Proporciona ticketIds[] o orderId" });
+    if (!ids.length || ids.length > 30 || !ids.every((t) => /^[\w-]{6,80}$/.test(t))) {
+      return res.status(400).json({ ok: false, error: "Boletos inválidos" });
     }
-
-    const ids: string[] = ticketIds || [];
-
-    // Mensaje introductorio opcional (no bloquea)
-    if (introMessage) {
-      try {
-        await sendWhatsAppText(phone, introMessage);
-      } catch (e) {
-        console.warn("⚠️ No se pudo enviar introMessage:", (e as any)?.message);
+    for (const tid of ids) {
+      const { order } = await resolveOrderAndSeatForTicket(tid);
+      if (!canAccessOrder(order, (req as any).user) || order.status !== "paid") {
+        return res.status(404).json({ ok: false, error: "Boleto no encontrado" });
       }
+    }
+
+    // El texto es fijo: el navegador no puede escribir mensajes desde nuestro número
+    try {
+      await sendWhatsAppText(phone, "¡Gracias por tu compra en NardeliTicket! Te enviamos tus boletos en PDF.");
+    } catch (e) {
+      console.warn("⚠️ No se pudo enviar introMessage:", (e as any)?.message);
     }
 
     const results: any[] = [];
@@ -120,14 +123,14 @@ export const sendTicketsController = async (req: Request, res: Response) => {
 
         try {
           // Envía el archivo adjunto real (sube a /media y manda document.id)
-          const resp = await sendWhatsAppDocumentFromFile(
+          await sendWhatsAppDocumentFromFile(
             phone,
             filePath,
             filename,
             caption,
             "application/pdf"
           );
-          results.push({ tid, mode: "file", ok: true, resp });
+          results.push({ tid, mode: "file", ok: true });
           continue; // siguiente ticket
         } catch (fileErr: any) {
           console.warn(`⚠️ Falló envío por archivo (${tid}). Fallback a link. Motivo:`, fileErr?.message);
@@ -135,11 +138,11 @@ export const sendTicketsController = async (req: Request, res: Response) => {
 
         // 3) Fallback: Enviar LINK
         const pdfUrl = buildTicketPdfUrl(req, tid);
-        const resp2 = await sendWhatsAppDocument(phone, pdfUrl, filename, caption);
-        results.push({ tid, mode: "link", ok: true, resp: resp2 });
+        await sendWhatsAppDocument(phone, pdfUrl, filename, caption);
+        results.push({ tid, mode: "link", ok: true });
       } catch (err: any) {
         console.error("❌ Error con ticket:", tid, err?.message || err);
-        results.push({ tid, ok: false, error: err?.message || "error" });
+        results.push({ tid, ok: false });
       }
     }
 
@@ -148,7 +151,7 @@ export const sendTicketsController = async (req: Request, res: Response) => {
     console.error("Error enviando boletos por WhatsApp:", err?.response?.data || err);
     return res.status(500).json({
       ok: false,
-      error: err?.response?.data || err?.message || "Error interno",
+      error: "No se pudieron enviar los boletos",
     });
   }
 };

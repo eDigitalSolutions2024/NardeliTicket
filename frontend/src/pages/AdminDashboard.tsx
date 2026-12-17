@@ -7,7 +7,8 @@ import { api } from "../api/client";
 import { TABLE_R } from "../layout/salonLayout";
 import { fetchLayouts } from "../api/layouts";
 import { buildSeatMap, originalSeatMap, type LayoutDef, type SeatMap } from "../layout/layoutModel";
-import LayoutsTab, { StageShape } from "../components/LayoutsTab";
+import LayoutsTab from "../components/LayoutsTab";
+import StageShape from "../components/StageShape";
 import "../CSS/adminDashboard.css";
 
 /* ==== helpers UI ==== */
@@ -307,7 +308,7 @@ function addSessionFromInput() {
       }
     } catch (err) {
       console.error(err);
-      alert("No se pudo eliminar.");
+      alert((err as any)?.response?.data?.error ?? "No se pudo eliminar.");
     }
   }
 

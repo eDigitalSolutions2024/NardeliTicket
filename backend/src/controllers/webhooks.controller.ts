@@ -22,7 +22,7 @@ export const stripeWebhook = async (req: Request, res: Response) => {
       const session = event.data.object as any;
       const orderId = session.metadata?.orderId as string | undefined;
 
-      if (orderId) {
+      if (orderId && session.payment_status === "paid") {
         // Marca la orden como pagada, emite boletos y vende holds (idempotente)
         await fulfillPaidOrder(orderId, { paymentIntentId: session.payment_intent });
       }

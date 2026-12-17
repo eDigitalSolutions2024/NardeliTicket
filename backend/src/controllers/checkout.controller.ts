@@ -2,7 +2,7 @@
 import { Request, Response } from "express";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
-import { Types } from "mongoose";
+import { Types, isValidObjectId } from "mongoose";
 import Order from "../models/Order";
 import SeatHold from "../models/SeatHold";
 import { stripe } from "../utils/stripe";
@@ -14,9 +14,18 @@ import {
   mergedTicketFileName,
 } from "../utils/tickets";
 import { printNardeliTicket, NardeliTicketPayload } from "../utils/zebraPrinter";
-import { numToLetter, tableLabelFromTableId } from "../utils/seatLabel";
+import { tableLabelFromTableId } from "../utils/seatLabel";
 import { fulfillPaidOrder } from "../utils/fulfillOrder";
-import { tableLabelsForEvent } from "../utils/layouts";
+import {
+  resolveCart,
+  releaseOwnPending,
+  claimSeats,
+  BookingError,
+  HOLD_MIN,
+  STRIPE_SESSION_MIN,
+  type ResolvedCart,
+} from "../utils/booking";
+import { canAccessOrder } from "../utils/security";
 import { nanoid } from "nanoid";
 
 
@@ -67,6 +76,8 @@ async function generalSoldQty(eventId: string): Promise<number> {
     status: { $in: ["paid", "pending_payment"] },
   })
     .select("status expiresAt items")
+    // las órdenes viejas sin fecha de expiración no deben apartar cupo para siempre
+    .where({ $or: [{ status: "paid" }, { createdAt: { $gt: new Date(now - 24 * 60 * 60 * 1000) } }] })
     .lean();
 
   let total = 0;
@@ -81,15 +92,6 @@ async function generalSoldQty(eventId: string): Promise<number> {
     for (const it of o.items || []) total += itemQty(it);
   }
   return total;
-}
-
-function zonePriceCentsFromEvent(eventDoc: any, zoneId: string): number {
-  const key = String(zoneId || "").toLowerCase(); // "vip" | "oro"
-  const cents = eventDoc?.pricingCents?.[key];
-  if (typeof cents === "number" && cents >= 0) return cents;
-  // fallback a pesos si no está migrado (multiplica *100)
-  const pesos = eventDoc?.pricing?.[key];
-  return typeof pesos === "number" ? Math.round(pesos * 100) : 0;
 }
 
 function priceCentsForItem(eventDoc: any, it: any): number {
@@ -116,650 +118,241 @@ function priceCentsForItem(eventDoc: any, it: any): number {
   return 0;
 }
 
-function computePricingCents(eventDoc: any, items: Array<any>) {
-  let subtotalCents = 0;
-  for (const it of items) {
-    const priceCents = priceCentsForItem(eventDoc, it);
-    const qty = itemQty(it);
-    subtotalCents += priceCents * qty;
-  }
-  const feesCents = Math.round((subtotalCents * SERVICE_FEE_PCT) / 100);
-  const taxCents = 0;
-  const discountCents = 0;
-  const totalCents = subtotalCents + feesCents + taxCents - discountCents;
+const isStaffUser = (user: any) => user?.role === "admin";
 
-  return {
-    subtotalCents,
-    feesCents,
-    taxCents,
-    discountCents,
-    totalCents,
-    currency: "MXN" as const,
-    servicePct: SERVICE_FEE_PCT,
-  };
+async function assertCapacity(eventDoc: any, qty: number) {
+  const capacity = eventDoc?.generalAdmission?.capacity;
+  if (capacity === null || capacity === undefined) return;
+  const left = Math.max(0, Number(capacity) - (await generalSoldQty(String(eventDoc._id))));
+  if (qty > left) {
+    throw new BookingError(
+      409,
+      left > 0 ? `Solo quedan ${left} boletos disponibles.` : "Boletos agotados para este evento."
+    );
+  }
+}
+
+/** Carga el evento y valida el carrito completo. */
+async function loadCart(req: Request & { user?: any }) {
+  const eventId = String(req.body?.eventId ?? "");
+  const eventDoc: any = isValidObjectId(eventId) ? await Event.findById(eventId).lean() : null;
+  if (!eventDoc) throw new BookingError(404, "El evento no existe.");
+  const cart = await resolveCart(eventDoc, req.body, isStaffUser(req.user), SERVICE_FEE_PCT);
+  return { eventId, eventDoc, cart };
+}
+
+function sendError(res: Response, err: any) {
+  if (err instanceof BookingError) {
+    return res.status(err.status).json({ error: "booking", message: err.message });
+  }
+  console.error("checkout error:", err);
+  return res
+    .status(500)
+    .json({ error: "checkout_failed", message: "No se pudo procesar la compra. Inténtalo de nuevo." });
 }
 
 // ---------- Handler: PRE-FLIGHT ----------
 export const preflightCheckout = async (req: Request & { user?: any }, res: Response) => {
   try {
-    console.log("🧪 PRECHECKOUT BODY");
-    console.log("eventId:", req.body?.eventId);
-    console.log("sessionId:", req.body?.sessionId);
-    console.log("sessionDate:", req.body?.sessionDate);
-
-    console.log("items length:", Array.isArray(req.body?.items) ? req.body.items.length : "NO ARRAY");
-
-    if (Array.isArray(req.body?.items) && req.body.items.length > 0) {
-      const it = req.body.items[0];
-      console.log("first item:", {
-        zoneId: it.zoneId,
-        tableId: it.tableId,
-        seatIds: it.seatIds,
-        unitPrice: it.unitPrice,
-      });
-    }
-    const { eventId, items } = req.body ?? {};
-    console.log("🧪 PRECHECKOUT BODY (seatLabels check)");
-    console.log("eventId:", eventId);
-    console.log("items length:", Array.isArray(items) ? items.length : 0);
-
-    const first = Array.isArray(items) ? items[0] : null;
-    console.log("first item keys:", first ? Object.keys(first) : null);
-    console.log("first item seatIds:", first?.seatIds);
-    console.log("first item seatLabels:", first?.seatLabels); // ✅ ESTE es el importante
-    console.log("first item:", first);
-
-    if (!eventId || !Array.isArray(items) || items.length === 0) {
-      return res
-        .status(400)
-        .json({ error: "bad_request", message: "eventId e items son requeridos" });
-    }
-
-    const eventDoc = await Event.findById(eventId).lean();
-    if (!eventDoc)
-      return res.status(404).json({ error: "not_found", message: "Evento no existe" });
-
-    // TODO (opcional): validar que asientos no estén vendidos / retenidos por otro usuario
-
-    const pricing = computePricingCents(eventDoc, items);
-
-    // Admisión general: validar cupo disponible antes de mandar a pago
-    if ((eventDoc as any).admissionType === "general") {
-      const capacity = (eventDoc as any)?.generalAdmission?.capacity;
-      if (capacity !== null && capacity !== undefined) {
-        const requestedQty = items.reduce((acc: number, it: any) => acc + itemQty(it), 0);
-        const sold = await generalSoldQty(String(eventDoc._id));
-        const left = Math.max(0, Number(capacity) - sold);
-        if (requestedQty > left) {
-          return res.status(409).json({
-            error: "sold_out",
-            message:
-              left > 0
-                ? `Solo quedan ${left} boletos disponibles.`
-                : "Boletos agotados para este evento.",
-            available: left,
-          });
-        }
-      }
-    }
-
-    // Si más adelante tienes holds previos, aquí devolverías holdGroupId/expiración real
-    const now = Date.now();
-    const expiresAt = new Date(now + 15 * 60 * 1000); // 15 min estimado
-
-    return res.json({
-      ok: true,
-      pricing,
-      hold: { holdGroupId: "hg_temp", expiresAt },
-    });
-  } catch (err: any) {
-    console.error(err);
-    return res.status(500).json({ error: "preflight_failed", message: err.message });
+    const { eventDoc, cart } = await loadCart(req);
+    if (eventDoc.admissionType === "general") await assertCapacity(eventDoc, cart.qty);
+    return res.json({ ok: true, pricing: cart.pricing });
+  } catch (err) {
+    return sendError(res, err);
   }
 };
+
+async function printCashTickets(eventDoc: any, cart: ResolvedCart, orderId: string, buyer: string) {
+  try {
+    const eventPlace = [eventDoc.venue, eventDoc.city].filter(Boolean).join(", ");
+    const base = {
+      eventName: eventDoc.title || "Evento Nardeli",
+      dateLabel: cart.sessionDate.toLocaleString("es-MX", { dateStyle: "medium", timeStyle: "short" }),
+      eventPlace,
+      orderFolio: orderId,
+      buyerName: buyer,
+      priceLabel: new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" }).format(
+        cart.pricing.totalCents / 100
+      ),
+    };
+    if (eventDoc.admissionType === "general") {
+      for (let i = 0; i < cart.qty; i++) {
+        await printNardeliTicket({
+          ...base,
+          zone: "GENERAL",
+          tableLabel: "-",
+          seatLabels: [`Boleto ${i + 1}/${cart.qty}`],
+          ticketCode: `${orderId}-${i + 1}`,
+        } as NardeliTicketPayload);
+      }
+    } else {
+      await printNardeliTicket({
+        ...base,
+        zone: cart.lines[0].zoneId,
+        tableLabel: cart.lines.map((l) => l.tableLabel).join(", "),
+        seatLabels: cart.lines.flatMap((l) => l.seatLabels),
+        ticketCode: orderId,
+      } as NardeliTicketPayload);
+    }
+  } catch (printErr) {
+    console.error("Error imprimiendo boletos en Zebra:", printErr);
+  }
+}
 
 /** POST /api/checkout */
 export const createCheckout = async (req: Request & { user?: any }, res: Response) => {
   try {
-    const {
-      eventId,
-      items,
-      totals,
-      sessionDate,
-      sessionId,
-      pricing: pricingFromClient,
-      paymentMethod = "card",   // 🔹 viene del front
-      cashPayment,              // 🔹 { amountGiven, change } cuando es efectivo
-      cashCustomer,             // 🔹 { name, phone?, email? } cuando es efectivo
-      holdGroupId,
-    } = req.body;
+    const { paymentMethod = "card", cashPayment, cashCustomer, sessionId } = req.body ?? {};
+    const userId = String(req.user.id);
 
-    if (!eventId || !Array.isArray(items) || items.length === 0 || !sessionId) {
-      return res
-        .status(400)
-        .json({ error: "bad_request", message: "eventId e items son requeridos" });
+    if (paymentMethod !== "card" && paymentMethod !== "cash") {
+      throw new BookingError(400, "Método de pago inválido.");
+    }
+    // Pago en efectivo SOLO para cuentas internas
+    if (paymentMethod === "cash" && !isStaffUser(req.user)) {
+      throw new BookingError(403, "El pago en efectivo solo lo registra la taquilla.");
+    }
+    const buyerName = String(cashCustomer?.name ?? "").trim().slice(0, 120);
+    if (paymentMethod === "cash" && !buyerName) {
+      throw new BookingError(400, "Para pago en efectivo es obligatorio el nombre del cliente.");
     }
 
-    const eventDoc = await Event.findById(eventId).lean();
-    if (!eventDoc)
-      return res.status(404).json({ error: "not_found", message: "Evento no existe" });
-
-    // Recalcula en servidor si no recibimos pricing del preflight (backward compatible)
-    const pricing =
-      pricingFromClient && typeof pricingFromClient.totalCents === "number"
-        ? pricingFromClient
-        : computePricingCents(eventDoc, items);
-
-    const userId = req.user?.id || req.user?._id || req.user?.email || "anon";
-
-    // 🔹 Roles para limitar pago en efectivo solo a admin/taquilla
-    const roles: string[] = Array.isArray(req.user?.roles)
-      ? req.user.roles
-      : req.user?.role
-      ? [req.user.role]
-      : [];
-
-    const isAdmin = roles.includes("admin") || roles.includes("taquilla") || roles.includes("staff");
-
-    // Pago en efectivo SOLO para cuentas internas (admin/taquilla)
-    if (paymentMethod === "cash" && !isAdmin) {
-      return res.status(403).json({
-        error: "forbidden",
-        message: "El pago en efectivo solo puede ser registrado por cuentas de taquilla/admin.",
-      });
-    }
+    const { eventId, eventDoc, cart } = await loadCart(req);
+    const general = eventDoc.admissionType === "general";
+    await releaseOwnPending(userId, eventId);
+    if (general) await assertCapacity(eventDoc, cart.qty);
 
     const now = new Date();
+    const _id = new Types.ObjectId();
+    const orderId = String(_id);
 
-    // Datos base comunes para cualquier método de pago
+    // Se apartan los asientos ANTES de cobrar para que nadie los compre dos veces
+    await claimSeats({
+      eventId,
+      sessionId: String(sessionId),
+      userId,
+      orderId,
+      lines: cart.lines,
+      status: paymentMethod === "cash" ? "sold" : "active",
+    });
+
+    const { pricing } = cart;
     const baseOrderData: any = {
+      _id,
       userId,
       eventId,
       sessionId,
-      sessionDate,
-      items,
-      totals, // snapshot en pesos (si lo quieres conservar)
+      sessionDate: cart.sessionDate,
+      items: cart.lines,
+      totals: {
+        subtotal: pricing.subtotalCents / 100,
+        fees: pricing.feesCents / 100,
+        total: pricing.totalCents / 100,
+        seatCount: cart.qty,
+      },
       currency: "MXN",
       totalsCents: {
         subtotal: pricing.subtotalCents,
         fees: pricing.feesCents,
-        tax: pricing.taxCents,
-        discount: pricing.discountCents,
+        tax: 0,
+        discount: 0,
         total: pricing.totalCents,
       },
-      paymentMethod, // 👈 lo agregamos al modelo
-      admissionType: (eventDoc as any).admissionType || "seated",
+      paymentMethod,
+      admissionType: general ? "general" : "seated",
     };
 
-    // ================================================================
-    // ADMISIÓN GENERAL: venta por cantidad de boletos (sin asientos)
-    // ================================================================
-    if ((eventDoc as any).admissionType === "general") {
-      const requestedQty = items.reduce((acc: number, it: any) => acc + itemQty(it), 0);
-      if (requestedQty <= 0) {
-        return res
-          .status(400)
-          .json({ error: "bad_request", message: "Debes elegir al menos un boleto." });
-      }
-
-      // Validar cupo (si no es ilimitado)
-      const capacity = (eventDoc as any)?.generalAdmission?.capacity;
-      if (capacity !== null && capacity !== undefined) {
-        const sold = await generalSoldQty(eventId);
-        if (sold + requestedQty > Number(capacity)) {
-          const left = Math.max(0, Number(capacity) - sold);
-          return res.status(409).json({
-            error: "sold_out",
-            message:
-              left > 0
-                ? `Solo quedan ${left} boletos disponibles.`
-                : "Boletos agotados para este evento.",
-            available: left,
-          });
-        }
-      }
-
-      const unitCents = priceCentsForItem(eventDoc, items[0] || {});
-
-      // ---------- GENERAL + TARJETA / STRIPE ----------
+    try {
       if (paymentMethod === "card") {
         const order = await Order.create({
           ...baseOrderData,
           status: "pending_payment",
+          expiresAt: new Date(Date.now() + HOLD_MIN * 60 * 1000),
           statusTimeline: [{ status: "pending_payment", at: now }],
         });
-        const orderId: string = String(order._id as unknown as Types.ObjectId);
 
-        const line_items: any[] = [
-          {
-            quantity: requestedQty,
-            price_data: {
-              currency: "mxn",
-              unit_amount: unitCents,
-              product_data: {
-                name: `Boletos • ${(eventDoc as any).title || "Evento"}`,
-                metadata: { eventId, admissionType: "general" },
-              },
+        const line_items: any[] = cart.lines.map((l) => ({
+          quantity: l.seatIds.length || l.quantity,
+          price_data: {
+            currency: "mxn",
+            unit_amount: l.unitCents,
+            product_data: {
+              name: general
+                ? `Boletos • ${eventDoc.title}`
+                : `Entradas • ${l.zoneId} mesa ${l.tableLabel} (${l.seatLabels.join(", ")})`,
             },
           },
-        ];
-
+        }));
         if (pricing.feesCents > 0) {
           line_items.push({
             quantity: 1,
             price_data: {
               currency: "mxn",
               unit_amount: pricing.feesCents,
-              product_data: {
-                name: `Tarifa de servicio (${pricing.servicePct ?? 5}%)`,
-                metadata: { kind: "service_fee", eventId },
-              },
+              product_data: { name: `Tarifa de servicio (${pricing.servicePct}%)` },
             },
           });
         }
 
         const session = await stripe.checkout.sessions.create({
           mode: "payment",
+          payment_method_types: ["card"],
           line_items,
           metadata: { orderId, eventId },
+          expires_at: Math.floor(Date.now() / 1000) + STRIPE_SESSION_MIN * 60,
           success_url: `${process.env.PUBLIC_URL}/checkout/success?orderId=${orderId}&pm=card&session_id={CHECKOUT_SESSION_ID}`,
           cancel_url: `${process.env.PUBLIC_URL}/checkout/cancel?order=${orderId}`,
         });
 
         order.stripe = { checkoutSessionId: session.id };
         await order.save();
-
         return res.json({ checkoutUrl: session.url, orderId });
       }
 
-      // ---------- GENERAL + EFECTIVO (SOLO ADMIN / TAQUILLA) ----------
-      if (paymentMethod === "cash") {
-        if (!cashCustomer?.name || !cashCustomer.name.trim()) {
-          return res.status(400).json({
-            error: "bad_request",
-            message: "Para pago en efectivo es obligatorio el nombre del cliente.",
-          });
-        }
-
-        const amountGivenNum = Number(cashPayment?.amountGiven ?? 0);
-        const changeNum = Number(cashPayment?.change ?? 0);
-
-        const order = await Order.create({
-          ...baseOrderData,
-          status: "paid",
-          paidAt: now,
-          buyer: {
-            name: cashCustomer.name.trim(),
-            phone: cashCustomer.phone?.trim() || undefined,
-            email: cashCustomer.email?.trim() || undefined,
-          },
-          statusTimeline: [
-            { status: "pending_payment", at: now, note: "Orden creada para pago en efectivo" },
-            { status: "paid", at: now, note: "Pago en efectivo registrado en taquilla" },
-          ],
-          cashPayment:
-            cashPayment && !Number.isNaN(amountGivenNum)
-              ? {
-                  amountGiven: amountGivenNum,
-                  change: changeNum,
-                  registeredAt: now,
-                  cashierUserId: userId,
-                }
-              : undefined,
-        });
-
-        const orderId: string = String(order._id as unknown as Types.ObjectId);
-
-        // Emitir N boletos genéricos de inmediato (efectivo = pagado)
-        order.tickets = buildGeneralTickets(orderId, requestedQty) as any;
-        await order.save();
-
-        // Imprimir en Zebra (un boleto por entrada)
-        try {
-          const eventName: string =
-            (eventDoc as any)?.title || (eventDoc as any)?.name || "Evento Nardeli";
-
-          const eventDateRaw: any =
-            sessionDate ||
-            (eventDoc as any)?.sessions?.[0]?.date ||
-            (eventDoc as any)?.date ||
-            undefined;
-          const dateLabel: string = eventDateRaw
-            ? new Date(eventDateRaw).toLocaleString("es-MX", {
-                dateStyle: "medium",
-                timeStyle: "short",
-              })
-            : "-";
-
-          const eventPlace: string =
-            [(eventDoc as any)?.venue, (eventDoc as any)?.city].filter(Boolean).join(", ") || "";
-
-          const priceLabel = new Intl.NumberFormat("es-MX", {
-            style: "currency",
-            currency: "MXN",
-          }).format(pricing.totalCents / 100);
-
-          for (let i = 0; i < requestedQty; i++) {
-            const payload: NardeliTicketPayload = {
-              eventName,
-              dateLabel,
-              eventPlace,
-              orderFolio: orderId,
-              zone: "GENERAL",
-              tableLabel: "-",
-              seatLabels: [`Boleto ${i + 1}/${requestedQty}`],
-              buyerName: cashCustomer.name.trim(),
-              priceLabel,
-              ticketCode: `${orderId}-${i + 1}`,
-            };
-            await printNardeliTicket(payload);
-          }
-          console.log("✅ Boletos impresos en Zebra para orden general", orderId);
-        } catch (printErr) {
-          console.error("Error imprimiendo boletos en Zebra:", printErr);
-        }
-
-        const successUrl = `${process.env.PUBLIC_URL}/checkout/success?orderId=${orderId}`;
-        return res.json({ ok: true, orderId, successUrl });
+      // Efectivo en taquilla
+      const amountGiven = Number(cashPayment?.amountGiven ?? 0);
+      if (!(amountGiven * 100 >= pricing.totalCents)) {
+        throw new BookingError(400, "El efectivo recibido no cubre el total.");
       }
-
-      return res
-        .status(400)
-        .json({ error: "invalid_payment_method", message: "Método de pago inválido" });
-    }
-
-    // Etiquetas del plano personalizado (null = salón original, usa letras)
-    const customLabels = await tableLabelsForEvent(eventDoc);
-
-    // ----------------------------------------------------------------
-    // CASO 1: TARJETA / STRIPE
-    // ----------------------------------------------------------------
-    if (paymentMethod === "card") {
-      const order = await Order.create({
-        ...baseOrderData,
-        status: "pending_payment",
-        statusTimeline: [{ status: "pending_payment", at: now }],
-      });
-
-      const orderId: string = String(order._id as unknown as Types.ObjectId);
-
-      // Agrupar por zona para líneas de "entradas"
-      const zoneAgg = new Map<
-        string,
-        { qty: number; unit_amount: number; tableNames: Set<string> }
-      >();
-      for (const it of items) {
-        const qty = Array.isArray(it.seatIds) ? it.seatIds.length : 0;
-        if (!qty) continue;
-
-        const zoneKey = String(it.zoneId).toUpperCase(); // "VIP" | "ORO"
-        const priceCents = priceCentsForItem(eventDoc, it); // <-- usa el helper con fallback
-
-        const current =
-          zoneAgg.get(zoneKey) || {
-            qty: 0,
-            unit_amount: priceCents,
-            tableNames: new Set<string>(),
-          };
-        current.qty += qty;
-        current.unit_amount = priceCents; // asegura el unit_amount
-        current.tableNames.add(String(it.tableId));
-        zoneAgg.set(zoneKey, current);
-      }
-
-      const line_items: any[] = [];
-
-      // 1) Entradas por zona
-      for (const [zoneKey, info] of zoneAgg) {
-        const tables = Array.from(info.tableNames).join(", ");
-        line_items.push({
-          quantity: info.qty,
-          price_data: {
-            currency: "mxn",
-            unit_amount: info.unit_amount, // precio por asiento (centavos)
-            product_data: {
-              name: `Entradas • ${zoneKey} (${tables})`,
-              metadata: { eventId, zoneId: zoneKey },
-            },
-          },
-        });
-      }
-
-      // 2) Tarifa de servicio como línea separada
-      if (pricing.feesCents > 0) {
-        line_items.push({
-          quantity: 1,
-          price_data: {
-            currency: "mxn",
-            unit_amount: pricing.feesCents,
-            product_data: {
-              name: `Tarifa de servicio (${pricing.servicePct ?? 5}%)`,
-              metadata: { kind: "service_fee", eventId },
-            },
-          },
-        });
-      }
-
-      const session = await stripe.checkout.sessions.create({
-        mode: "payment",
-        line_items,
-        metadata: { orderId, eventId },
-        success_url: `${process.env.PUBLIC_URL}/checkout/success?orderId=${orderId}&pm=card&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${process.env.PUBLIC_URL}/checkout/cancel?order=${orderId}`,
-        // customer_email: req.user?.email,
-      });
-
-      order.stripe = { checkoutSessionId: session.id };
-      await order.save();
-
-      // Crear holds (uno por asiento) - backward compatible
-    // Crear holds (uno por asiento) - TARJETA
-const holdDocs = items.flatMap((it: any) =>
-  (it.seatIds || []).map((s: string, idx: number) => {
-    const seatLabel =
-      Array.isArray(it.seatLabels) && typeof it.seatLabels[idx] === "string"
-        ? String(it.seatLabels[idx]).trim()
-        : undefined;
-
-    // tableLabel: "VIP-01" -> "VIP-A" / "ORO-18" -> "ORO-R"
-    const num = parseInt(String(it.tableId).split("-")[1] || "0", 10);
-    const tableLetter = Number.isFinite(num) && num > 0 ? numToLetter(num) : undefined;
-    const tableLabel =
-      customLabels?.get(String(it.tableId)) ??
-      (tableLetter ? `${String(it.zoneId).toUpperCase()}-${tableLetter}` : undefined);
-
-    return {
-      eventId,
-      sessionId,
-      tableId: it.tableId,      // para lógica/bloqueo
-      seatId: s,                // para lógica/bloqueo
-      zoneId: it.zoneId,        // recomendado
-      seatLabel,                // NUEVO: "A4"
-      tableLabel,               // NUEVO: "VIP-A"
-      userId,
-      orderId,
-      status: "active",
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000),
-    };
-  })
-);
-
-if (holdDocs.length) {
-  await SeatHold.insertMany(holdDocs, { ordered: false });
-}
-
-
-      return res.json({ checkoutUrl: session.url, orderId });
-    }
-
-    // ----------------------------------------------------------------
-    // CASO 2: PAGO EN EFECTIVO (SOLO ADMIN / TAQUILLA)
-    // ----------------------------------------------------------------
-    if (paymentMethod === "cash") {
-      // Validar datos del cliente
-      if (!cashCustomer?.name || !cashCustomer.name.trim()) {
-        return res.status(400).json({
-          error: "bad_request",
-          message: "Para pago en efectivo es obligatorio el nombre del cliente.",
-        });
-      }
-
-      const amountGivenNum = Number(cashPayment?.amountGiven ?? 0);
-      const changeNum = Number(cashPayment?.change ?? 0);
-
       const order = await Order.create({
         ...baseOrderData,
         status: "paid",
         paidAt: now,
         buyer: {
-          name: cashCustomer.name.trim(),
-          phone: cashCustomer.phone?.trim() || undefined,
-          email: cashCustomer.email?.trim() || undefined,
+          name: buyerName,
+          phone: String(cashCustomer.phone ?? "").trim() || undefined,
+          email: String(cashCustomer.email ?? "").trim() || undefined,
         },
         statusTimeline: [
           { status: "pending_payment", at: now, note: "Orden creada para pago en efectivo" },
           { status: "paid", at: now, note: "Pago en efectivo registrado en taquilla" },
         ],
-        cashPayment:
-          cashPayment && !Number.isNaN(amountGivenNum)
-            ? {
-                amountGiven: amountGivenNum,
-                change: changeNum,
-                registeredAt: now,
-                cashierUserId: userId,
-              }
-            : undefined,
+        cashPayment: {
+          amountGiven,
+          change: (Math.round(amountGiven * 100) - pricing.totalCents) / 100,
+          registeredAt: now,
+          cashierUserId: userId,
+        },
       });
 
-      const orderId: string = String(order._id as unknown as Types.ObjectId);
-
-
-
-            // ------------------------
-      // IMPRIMIR BOLETO EN ZEBRA
-      // ------------------------
-      try {
-        const eventName: string =
-          (eventDoc as any)?.title ||
-          (eventDoc as any)?.name ||
-          "Evento Nardeli";
-
-        const eventDateRaw: any =
-          sessionDate ||
-          (eventDoc as any)?.sessions?.[0]?.date ||
-          (eventDoc as any)?.date ||
-          undefined;
-        const dateLabel: string = eventDateRaw
-          ? new Date(eventDateRaw).toLocaleString("es-MX", {
-              dateStyle: "medium",
-              timeStyle: "short",
-            })
-          : "-";
-
-        const eventPlace: string =
-          [ (eventDoc as any)?.venue, (eventDoc as any)?.city ]
-            .filter(Boolean)
-            .join(", ") ||
-          (eventDoc as any)?.place ||
-          "";
-
-        // Zona / mesa / asientos (resumen de toda la orden)
-        const firstItem = Array.isArray(items) && items.length > 0 ? items[0] : null;
-        const zone: string = firstItem?.zoneId
-          ? String(firstItem.zoneId).toUpperCase()
-          : "GENERAL";
-
-        const tableSet = new Set<string>();
-        const seatLabels: string[] = [];
-        for (const it of items as any[]) {
-          if (it.tableId) tableSet.add(customLabels?.get(String(it.tableId)) ?? String(it.tableId));
-          (it.seatIds || []).forEach((s: string, idx: number) => {
-            seatLabels.push(String((customLabels && it.seatLabels?.[idx]) || s));
-          });
-        }
-        const tableLabel = Array.from(tableSet).join(", ");
-
-        // Precio total en formato bonito
-        const totalPesos = pricing.totalCents / 100;
-        const priceLabel = new Intl.NumberFormat("es-MX", {
-          style: "currency",
-          currency: "MXN",
-        }).format(totalPesos);
-
-        const payload: NardeliTicketPayload = {
-          eventName,
-          dateLabel,
-          eventPlace,
-          orderFolio: orderId,
-          zone,
-          tableLabel,
-          seatLabels,
-          buyerName: cashCustomer.name.trim(),
-          priceLabel,
-          ticketCode: orderId, // lo mismo que Folio
-        };
-
-        await printNardeliTicket(payload);
-        console.log("✅ Boleto impreso en Zebra para orden", orderId);
-      } catch (printErr) {
-        console.error("Error imprimiendo boleto en Zebra:", printErr);
+      if (general) {
+        order.tickets = buildGeneralTickets(orderId, cart.qty) as any;
+        await order.save();
       }
+      await printCashTickets(eventDoc, cart, orderId, buyerName);
 
-
-
-
-      // Para efectivo: los asientos ya quedan "vendidos" de inmediato
-      const holdDocs = items.flatMap((it: any) =>
-        (it.seatIds || []).map((s: string, idx: number) => {
-          const seatLabel =
-            Array.isArray(it.seatLabels) && typeof it.seatLabels[idx] === "string"
-              ? String(it.seatLabels[idx]).trim()
-              : undefined;
-
-
-          // opción 1 (recomendada): calcular tableLabel desde tableId "ORO-18" => "R"
-          const num = parseInt(String(it.tableId).split("-")[1] || "0", 10);
-          const tableLetter = Number.isFinite(num) && num > 0 ? numToLetter(num) : undefined;
-          const tableLabel =
-            customLabels?.get(String(it.tableId)) ??
-            (tableLetter ? `${String(it.zoneId).toUpperCase()}-${tableLetter}` : undefined);
-
-          return {
-            eventId,
-            sessionId,
-            tableId: it.tableId,      // se queda así para lógica/bloqueo
-            seatId: s,                // se queda así para lógica/bloqueo
-            seatLabel,                // 👈 NUEVO: "R2"
-            tableLabel,               // 👈 NUEVO: "ORO-R" (o guarda solo "R" si prefieres)
-            userId,
-            orderId,
-            status: "sold",
-            expiresAt: null,
-            zoneId: it.zoneId,        // 👈 recomendado guardarlo también
-          };
-        })
-      );
-
-      if (holdDocs.length) {
-        await SeatHold.insertMany(holdDocs, { ordered: false });
-      }
-
-
-      const successUrl = `${process.env.PUBLIC_URL}/checkout/success?orderId=${orderId}`;
-
-      return res.json({ ok: true, orderId, successUrl });
-
-
-      
+      return res.json({
+        ok: true,
+        orderId,
+        successUrl: `${process.env.PUBLIC_URL}/checkout/success?orderId=${orderId}`,
+      });
+    } catch (e) {
+      // no dejar asientos apartados si la orden no se pudo completar
+      await Promise.all([SeatHold.deleteMany({ orderId }), Order.deleteOne({ _id })]);
+      throw e;
     }
-
-    // Si llega algo raro
-    return res
-      .status(400)
-      .json({ error: "invalid_payment_method", message: "Método de pago inválido" });
-  } catch (err: any) {
-    console.error(err);
-    return res.status(500).json({ error: "checkout_failed", message: err.message });
+  } catch (err) {
+    return sendError(res, err);
   }
 };
 
@@ -769,11 +362,13 @@ if (holdDocs.length) {
  */
 export async function streamSingleTicketPdf(req: Request, res: Response) {
   try {
-    const { ticketId } = req.params;
+    const ticketId = String(req.params.ticketId);
 
     // 1) Busca la orden que contiene ese ticket
     const order = await Order.findOne({ "tickets.ticketId": ticketId }).lean();
-    if (!order) return res.status(404).json({ message: "Boleto no encontrado" });
+    if (!order || !canAccessOrder(order, (req as any).user)) {
+      return res.status(404).json({ message: "Boleto no encontrado" });
+    }
 
     const ticket = (order.tickets || []).find(
       (t: any) => String(t.ticketId) === String(ticketId)
@@ -883,8 +478,10 @@ export async function streamSingleTicketPdf(req: Request, res: Response) {
 export async function generateOrderTicketsPdfs(req: Request, res: Response) {
   try {
     const { orderId } = req.params;
-    const order = await Order.findById(orderId).lean();
-    if (!order) return res.status(404).json({ message: "Orden no encontrada" });
+    const order = isValidObjectId(orderId) ? await Order.findById(orderId).lean() : null;
+    if (!order || !canAccessOrder(order, (req as any).user)) {
+      return res.status(404).json({ message: "Orden no encontrada" });
+    }
     if (order.status !== "paid") {
       return res.status(400).json({ message: "La orden no está pagada" });
     }
@@ -944,8 +541,6 @@ export async function generateOrderTicketsPdfs(req: Request, res: Response) {
   orderId,
   status: { $in: ["sold", "active"] }, // card -> active, cash -> sold
 }).lean();
-
-    console.log("SeatHold sample:", seats[0]);
 
     const tickets = seats.map((s: any) => ({
   ticketId: String(s._id),       // 👈 ticket pdf id = SeatHold _id (consistente)
@@ -1030,8 +625,6 @@ export async function generateOrderTicketsPdfs(req: Request, res: Response) {
         eventDate,
         eventPlace,
       };
-console.log("DEBUG seatForPdf ->", seatForPdf);
-
       await ensureTicketPdf({
         ticketId: t.ticketId,
         order: orderForPdf,
@@ -1064,7 +657,7 @@ console.log("DEBUG seatForPdf ->", seatForPdf);
     console.error("generateOrderTicketsPdfs error:", e);
     return res
       .status(500)
-      .json({ message: "No se pudieron generar los PDFs", detail: e.message });
+      .json({ message: "No se pudieron generar los PDFs" });
   }
   
 }
@@ -1077,8 +670,10 @@ console.log("DEBUG seatForPdf ->", seatForPdf);
 export async function getOrderStatus(req: Request, res: Response) {
   try {
     const { orderId } = req.params;
-    const order = await Order.findById(orderId).lean();
-    if (!order) return res.status(404).json({ message: "Orden no encontrada" });
+    const order = isValidObjectId(orderId) ? await Order.findById(orderId).lean() : null;
+    if (!order || !canAccessOrder(order, (req as any).user)) {
+      return res.status(404).json({ message: "Orden no encontrada" });
+    }
 
     if (order.status !== "paid" && (order as any)?.stripe?.checkoutSessionId) {
       try {
@@ -1105,6 +700,7 @@ export async function getOrderStatus(req: Request, res: Response) {
       ticketCount,
     });
   } catch (e: any) {
-    return res.status(500).json({ message: "Error consultando estado", detail: e.message });
+    console.error("getOrderStatus error:", e);
+    return res.status(500).json({ message: "Error consultando estado" });
   }
 }

@@ -2,6 +2,8 @@ import { Request, Response } from "express";
 import { Event } from "../models/Event";
 import SeatHold from "../models/SeatHold";
 import { eventsHaveSales } from "../utils/layouts";
+import { escapeRegex } from "../utils/security";
+import { isValidObjectId } from "mongoose";
 
 /**
  * Normaliza la config de admisión general.
@@ -28,20 +30,20 @@ function normalizeGeneralAdmission(input: any) {
 }
 
 
+const isAdmin = (req: Request) => (req as any).user?.role === "admin";
+
 /** GET /api/events */
 export async function listEvents(req: Request, res: Response) {
-  const { q = "", city = "Todos", when = "all" } = req.query as {
-    q?: string; city?: string; when?: "all"|"week"|"month";
-  };
+  const q = String(req.query.q ?? "").slice(0, 80);
+  const city = String(req.query.city ?? "Todos");
+  const when = String(req.query.when ?? "all");
 
-  const filter: any = {};
+  // los borradores solo los ve el admin
+  const filter: any = isAdmin(req) ? {} : { status: "published" };
   if (city && city !== "Todos") filter.city = city;
   if (q) {
-    filter.$or = [
-      { title: { $regex: q, $options: "i" } },
-      { venue: { $regex: q, $options: "i" } },
-      { city:  { $regex: q, $options: "i" } },
-    ];
+    const rx = { $regex: escapeRegex(q), $options: "i" };
+    filter.$or = [{ title: rx }, { venue: rx }, { city: rx }];
   }
   if (when !== "all") {
     const now = new Date();
@@ -56,9 +58,11 @@ export async function listEvents(req: Request, res: Response) {
 
 /** GET /api/events/:id */
 export async function getEvent(req: Request, res: Response) {
-  const { id } = req.params;
-  const ev = await Event.findById(id).lean();
-  if (!ev) return res.status(404).json({ error: "Event not found" });
+  const id = String(req.params.id);
+  const ev = isValidObjectId(id) ? await Event.findById(id).lean() : null;
+  if (!ev || (ev.status !== "published" && !isAdmin(req))) {
+    return res.status(404).json({ error: "Event not found" });
+  }
   res.json(ev);
 }
 
@@ -155,7 +159,25 @@ export async function updateEvent(req: Request, res: Response) {
     if (category !== undefined) update.category = category;
 
     if (Array.isArray(sessions)) {
-      update.sessions = sessions.map((s: any) => ({ date: new Date(s.date ?? s) }));
+      const before: any = await Event.findById(id).select("sessions").lean();
+      const ids = new Map<number, any>(
+        (before?.sessions ?? []).map((s: any) => [new Date(s.date).getTime(), s._id])
+      );
+      update.sessions = sessions.map((s: any) => {
+        const date = new Date(s.date ?? s);
+        const _id = ids.get(date.getTime());
+        return _id ? { _id, date } : { date };
+      });
+
+      // una fecha con ventas no se puede quitar ni cambiar: sus asientos quedarían libres
+      const kept = new Set(update.sessions.map((s: any) => String(s._id)));
+      const removed = (before?.sessions ?? []).map((s: any) => String(s._id)).filter((x: string) => !kept.has(x));
+      if (
+        removed.length &&
+        (await SeatHold.exists({ eventId: String(id), sessionId: { $in: removed }, status: { $in: ["sold", "active"] } }))
+      ) {
+        return res.status(409).json({ error: "No puedes quitar o cambiar una fecha que ya tiene ventas." });
+      }
     }
 
     if (status !== undefined) update.status = status;        // ⬅️ aplica status
@@ -212,6 +234,9 @@ export async function updateEvent(req: Request, res: Response) {
 export async function deleteEvent(req: Request, res: Response) {
   try {
     const { id } = req.params;
+    if (await eventsHaveSales([String(id)])) {
+      return res.status(409).json({ error: "No se puede eliminar un evento con ventas. Pásalo a borrador." });
+    }
     const ev = await Event.findByIdAndDelete(id);
     if (!ev) return res.status(404).json({ error: "Event not found" });
     res.json({ ok: true });
@@ -229,14 +254,23 @@ export async function deleteEvent(req: Request, res: Response) {
 export async function getBlockedSeats(req: Request, res: Response) {
   try {
     const { eventId } = req.params;
-    const { sessionId } = req.query as { sessionId?: string };
+    const sessionId = String(req.query.sessionId ?? "");
+    const userId = (req as any).user?.id;
 
     if (!sessionId) {
       return res.status(400).json({ error: "missing_sessionId" });
     }
 
+    // Los apartados propios sin pagar no se le muestran como ocupados a su dueño
     const holds = await SeatHold.find(
-      { eventId, sessionId, status: { $in: ["sold", "active"] } }, // ✅ ahora por sesión
+      {
+        eventId,
+        sessionId,
+        $or: [
+          { status: "sold" },
+          { status: "active", expiresAt: { $gt: new Date() }, ...(userId && { userId: { $ne: userId } }) },
+        ],
+      },
       { tableId: 1, seatId: 1, _id: 0 }
     ).lean();
 

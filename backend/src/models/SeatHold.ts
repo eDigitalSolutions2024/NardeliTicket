@@ -56,6 +56,7 @@ SeatHoldSchema.index(
   { eventId: 1, sessionId: 1, tableId: 1, seatId: 1 },
   {
     unique: true,
+    name: "unique_sold_seat",
     partialFilterExpression: { status: "sold", seatId: { $exists: true, $type: "string" } },
   }
 );

@@ -46,23 +46,20 @@ api.interceptors.request.use((config) => {
 /* ============================================================
    Refresh control (evita condiciones de carrera)
    ============================================================ */
-let isRefreshing = false;
-let waitQueue: Array<() => void> = [];
-
-function pushWaiter(resolve: () => void) {
-  waitQueue.push(resolve);
-}
-
-function flushWaiters() {
-  waitQueue.forEach((fn) => fn());
-  waitQueue = [];
-}
+let refreshing: Promise<string> | null = null;
 
 /**
  * Llama al endpoint de refresh usando axios "crudo" (sin interceptores)
  * para evitar bucles si /auth/refresh devuelve 401.
  */
-async function refreshAccessToken(): Promise<string> {
+function refreshAccessToken(): Promise<string> {
+  refreshing ??= requestNewToken().finally(() => {
+    refreshing = null;
+  });
+  return refreshing;
+}
+
+async function requestNewToken(): Promise<string> {
   const resp = await axios.post(
     `${API_BASE}/auth/refresh`,
     null,
@@ -91,22 +88,12 @@ api.interceptors.response.use(
     if (status === 401 && !original._retry && !isRefreshCall) {
       original._retry = true;
 
-      if (isRefreshing) {
-        // Espera a que termine el refresh en curso
-        await new Promise<void>((resolve) => pushWaiter(resolve));
-      } else {
-        // Inicia refresh
-        isRefreshing = true;
-        try {
-          await refreshAccessToken();
-          flushWaiters();
-        } catch (e) {
-          // Refresh falló: limpiamos token y propagamos
-          setAccessToken(null);
-          isRefreshing = false;
-          throw e;
-        }
-        isRefreshing = false;
+      try {
+        await refreshAccessToken();
+      } catch (e) {
+        // Refresh falló: limpiamos token y propagamos
+        setAccessToken(null);
+        throw e;
       }
 
       // Reintenta la request original con el nuevo token

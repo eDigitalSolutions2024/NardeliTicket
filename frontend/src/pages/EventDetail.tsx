@@ -4,9 +4,8 @@ import { getEvent } from "../api/events";
 import type { EventItem, EventSession } from "../types/Event";
 import { useAuth } from "../auth/AuthProviders";
 import "../CSS/EventDetail.css";
+import { useCart } from "../store/useCartStore";
 
-const PENDING_KEY = "NT_PENDING_CHECKOUT";
-const SERVICE_FEE_PCT = 5;
 
 function money(n: number) {
   return new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" }).format(n);
@@ -34,34 +33,28 @@ export default function EventDetail() {
   const gaPrice = event?.generalAdmission?.price ?? 0;
   const gaCapacity = event?.generalAdmission?.capacity ?? null;
 
+  const setCart = useCart((s) => s.setCart);
+
   function goToCheckoutGeneral() {
     if (!event || !selected) return;
     const quantity = Math.max(1, qty);
-    const subtotal = gaPrice * quantity;
-    const fees = Math.round(subtotal * SERVICE_FEE_PCT) / 100;
-    const payload = {
+    setCart({
       eventId: event.id,
+      sessionId: selected.sessionId,
+      sessionDate: selected.sessionDate,
       items: [
         {
           zoneId: "GENERAL",
           tableId: "GENERAL",
           ticketType: "general",
           quantity,
-          seatIds: [] as string[],
+          seatIds: [],
           unitPrice: gaPrice,
         },
       ],
-      totals: { subtotal, fees, total: subtotal + fees, seatCount: quantity },
-      sessionDate: selected.sessionDate,
-      sessionId: selected.sessionId,
-    };
-
-    if (!user) {
-      sessionStorage.setItem(PENDING_KEY, JSON.stringify(payload));
-      navigate("/auth?tab=login", { state: { redirectTo: "/cart" }, replace: true });
-      return;
-    }
-    navigate("/cart", { state: payload });
+    });
+    if (!user) navigate("/auth?tab=login", { state: { redirectTo: "/cart" } });
+    else navigate("/cart");
   }
 
   useEffect(() => {

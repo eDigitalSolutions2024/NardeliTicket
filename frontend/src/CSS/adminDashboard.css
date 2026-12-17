@@ -8,12 +8,12 @@
   isolation: isolate;
   min-height: 100vh;
   width: 100%;
-  background-color: #140d28;
+  background-color: #31265e;
   background:
     radial-gradient(1100px 560px at 50% -10%, rgba(124, 58, 237, 0.32), transparent 60%),
     radial-gradient(900px 540px at 10% 100%, rgba(147, 51, 234, 0.24), transparent 55%),
     radial-gradient(800px 500px at 90% 40%, rgba(168, 85, 247, 0.16), transparent 50%),
-    linear-gradient(180deg, #171032 0%, #140d28 50%, #0d0820 100%);
+    linear-gradient(180deg, #372a6b 0%, #31265e 50%, #2a2054 100%);
   background-attachment: fixed;
   color: var(--color-on-dark, #f3effd);
 }
@@ -28,7 +28,7 @@
   background:
     radial-gradient(1100px 560px at 50% -10%, rgba(124, 58, 237, 0.32), transparent 60%),
     radial-gradient(900px 540px at 10% 100%, rgba(147, 51, 234, 0.24), transparent 55%),
-    linear-gradient(180deg, #171032 0%, #140d28 50%, #0d0820 100%);
+    linear-gradient(180deg, #372a6b 0%, #31265e 50%, #2a2054 100%);
 }
 
 /* --- Layout base --- */
@@ -355,7 +355,7 @@ input[type="checkbox"] {
   border-color: rgba(255, 255, 255, 0.08);
 }
 .admin-form select option {
-  background: #171032;
+  background: #372a6b;
   color: #ffffff;
 }
 .admin-form input:focus, .admin-form select:focus {
@@ -520,7 +520,7 @@ input[type="checkbox"] {
   box-sizing: border-box;
 }
 .filter-bar select option {
-  background: #171032;
+  background: #372a6b;
   color: #ffffff;
 }
 .filter-bar select:focus,

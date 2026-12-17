@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { api, bootstrapSessionSilently, setAccessToken } from "../api/client";
+import { useCart } from "../store/useCartStore";
 
 type Role = "admin" | "user" | "asistente" | string;
 
@@ -78,6 +79,7 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
     } finally {
       setAccessToken(null);
       setUser(null);
+      useCart.getState().clear();
     }
   }
 

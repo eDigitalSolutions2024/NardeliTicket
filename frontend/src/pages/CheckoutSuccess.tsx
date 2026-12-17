@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState, useRef } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { API_BASE, api } from "../api/client";
 import "../CSS/CheckoutSuccess.css";
+import { useCart } from "../store/useCartStore";
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 type LocationState = {
@@ -30,14 +31,6 @@ function buildWaUrl(message: string, phone?: string) {
   const encoded = encodeURIComponent(message);
   const to = sanitizePhone(phone || "");
   return to ? `https://wa.me/${to}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
-}
-function getPhoneFromStorage(): string | null {
-  try {
-    const raw = localStorage.getItem("NT_PENDING_CHECKOUT");
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
-    return obj?.buyer?.phone || obj?.phone || null;
-  } catch { return null; }
 }
 function buildOrderPdfUrl(orderId: string): string {
   const base = API_BASE.replace(/\/+$/, "");
@@ -256,14 +249,25 @@ export default function CheckoutSuccess() {
   const [phone, setPhone] = useState<string>(() => {
     const fromState = sanitizePhone(state.phone || "");
     const fromQuery = sanitizePhone(searchParams.get("phone") || "");
-    const fromStorage = sanitizePhone(getPhoneFromStorage() || "");
-    return fromState || fromQuery || fromStorage || "";
+    return fromState || fromQuery;
   });
   const [sendingWa, setSendingWa] = useState(false);
   const [sentOkWa, setSentOkWa] = useState<boolean | null>(null);
   const [sendErrWa, setSendErrWa] = useState<string | null>(null);
   const alreadySentRef = useRef(false);
   const zebraPrintedRef = useRef(false);
+
+  // vaciar el carrito solo cuando el servidor confirma el pago de ESTA orden
+  useEffect(() => {
+    if (!orderId) return;
+    api
+      .get(`/checkout/orders/${orderId}/status`)
+      .then(({ data }) => {
+        const { cart, clear } = useCart.getState();
+        if (data?.paid && cart?.orderId === orderId) clear();
+      })
+      .catch(() => {});
+  }, [orderId]);
 
   // 1) Polling tarjeta
   useEffect(() => {

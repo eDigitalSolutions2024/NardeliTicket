@@ -6,7 +6,7 @@
   top: 0;
   z-index: 100;
   width: 100%;
-  background: linear-gradient(180deg, rgba(23, 14, 46, 0.92), rgba(15, 10, 30, 0.88));
+  background: linear-gradient(180deg, rgba(55, 42, 105, 0.92), rgba(43, 33, 82, 0.88));
   backdrop-filter: saturate(180%) blur(20px);
   -webkit-backdrop-filter: saturate(180%) blur(20px);
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);

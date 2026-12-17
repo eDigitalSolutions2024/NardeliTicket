@@ -36,7 +36,7 @@
   background:
     radial-gradient(1000px 520px at 50% -10%, rgba(124, 58, 237, 0.22), transparent 60%),
     radial-gradient(820px 500px at 12% 100%, rgba(147, 51, 234, 0.15), transparent 55%),
-    linear-gradient(180deg, #171032 0%, #140d28 55%, #0d0820 100%);
+    linear-gradient(180deg, #372a6b 0%, #31265e 55%, #2a2054 100%);
 }
 
 /* Texto legible sobre el fondo oscuro (sin afectar el contenido de las tarjetas) */

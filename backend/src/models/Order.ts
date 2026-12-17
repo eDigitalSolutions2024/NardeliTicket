@@ -61,6 +61,7 @@ export interface IOrder extends Document {
   userId: string;
   eventId: string;
   admissionType?: "seated" | "general";
+  sessionId?: string;
   sessionDate?: Date;
   items: OrderItem[];
 
@@ -167,6 +168,7 @@ const OrderSchema = new Schema<IOrder>(
     admissionType: { type: String, enum: ["seated", "general"], default: "seated" },
 
     totalsCents: { type: TotalsCentsSchema, default: () => ({}) },
+    sessionId:   { type: String }, // función comprada
     sessionDate: Date,
     items:       [ItemSchema],
     

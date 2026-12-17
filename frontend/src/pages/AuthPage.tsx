@@ -5,6 +5,7 @@ import Login from "./Login";
 import Register from "./Register";
 import "../CSS/Auth.css";
 import { useAuth } from "../auth/AuthProviders";
+import { useCart } from "../store/useCartStore";
 import logoMaroon from "../assets/nardeli-mark-maroon.png";
 
 type Tab = "login" | "register";
@@ -23,7 +24,8 @@ export default function AuthPage() {
 
   const location = useLocation() as any;
   const navigate = useNavigate();
-  const redirectTo: string = location.state?.redirectTo || "/cart";
+  const hasCart = useCart((s) => !!s.cart);
+  const redirectTo: string = location.state?.redirectTo || (hasCart ? "/cart" : "/home");
 
   // ✅ usa el contexto de auth (no localStorage)
   const { user, ready } = useAuth();
@@ -38,13 +40,7 @@ export default function AuthPage() {
 
   // onSuccess: solo navega. Nada de tokens aquí.
   const handleAuthSuccess = useCallback(() => {
-    // intenta recuperar payload pendiente y pásalo como state
-    let pending: any = null;
-    try {
-      const raw = sessionStorage.getItem("NT_PENDING_CHECKOUT");
-      if (raw) pending = JSON.parse(raw);
-    } catch {}
-    navigate(redirectTo, { replace: true, state: pending || undefined });
+    navigate(redirectTo, { replace: true });
   }, [navigate, redirectTo]);
 
   return (

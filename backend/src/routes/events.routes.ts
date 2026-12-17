@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
 import {
   listEvents,
   getEvent,
@@ -11,12 +11,15 @@ import { requireAuth, requireAdmin } from "../middlewares/requireAuth";
 
 const router = Router();
 
-// Público (NO deben pedir token)
-router.get("/", listEvents);
+// Público. Si llega un token se valida (así el admin ve borradores)
+const maybeAuth: RequestHandler = (req, res, next) =>
+  req.headers.authorization ? requireAuth(req, res, next) : next();
 
-router.get("/:eventId/blocked", getBlockedSeats); 
+router.get("/", maybeAuth, listEvents);
 
-router.get("/:id", getEvent);
+router.get("/:eventId/blocked", maybeAuth, getBlockedSeats);
+
+router.get("/:id", maybeAuth, getEvent);
 
 // Solo ADMIN
 router.post("/", requireAuth, requireAdmin, createEvent);

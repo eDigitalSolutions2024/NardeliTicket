@@ -1,25 +1,12 @@
 // src/pages/Cart.tsx
 import { useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate, Link } from "react-router-dom";
+import { useNavigate, Link } from "react-router-dom";
 import { api } from "../api/client";
-import { getEvent } from "../api/events";
+import { useAuth } from "../auth/AuthProviders";
+import { getEvent, fetchBlockedSeats } from "../api/events";
+import { useCart, itemQty } from "../store/useCartStore";
 import type { EventItem } from "../types/Event";
 import "../CSS/Cart.css";
-
-type CartItem = {
-  zoneId: string;      // "VIP" | "ORO" | "GENERAL"
-  tableId: string;     // p.ej. "ORO-04" | "GENERAL"
-  seatIds: string[];   // ["S183", ...] (vacío en admisión general)
-  unitPrice: number;   // precio por asiento/boleto
-  quantity?: number;   // admisión general: cantidad de boletos
-  ticketType?: string; // admisión general
-};
-
-// Cantidad de boletos de un item: por asientos (seated) o por cantidad (general)
-function itemQty(it: CartItem): number {
-  if (Array.isArray(it.seatIds) && it.seatIds.length) return it.seatIds.length;
-  return Number.isFinite(Number(it.quantity)) ? Number(it.quantity) : 0;
-}
 
 type CartTotals = {
   subtotal: number;
@@ -34,87 +21,85 @@ type BuyerInfo = {
   email?: string;
 };
 
-type CartPayload = {
-  eventId: string;
-  items: CartItem[];
-  totals: CartTotals;
-  sessionDate?: string;
-  sessionId?: string;
-  buyer?: BuyerInfo;
-};
-
 type PaymentMethod = "card" | "cash";
 
-const PENDING_KEY = "NT_PENDING_CHECKOUT";
+// El servidor recalcula todo al cobrar; esto es solo para mostrarlo
+const FEE_PCT = 5;
 
 function money(n: number, currency = "MXN") {
   return new Intl.NumberFormat("es-MX", { style: "currency", currency }).format(n);
 }
 
 export default function CartPage() {
-  const location = useLocation();
   const navigate = useNavigate();
+  const isStaff = useAuth().user?.role === "admin";
 
-  // 1) Cargar payload desde state o sessionStorage
-  const initialPayload: CartPayload | null = useMemo(() => {
-    if (location.state) return location.state as CartPayload;
-    try {
-      const raw = sessionStorage.getItem(PENDING_KEY);
-      return raw ? (JSON.parse(raw) as CartPayload) : null;
-    } catch {
-      return null;
-    }
-  }, [location.state]);
-
-  const [items, setItems] = useState<CartItem[]>(initialPayload?.items ?? []);
-  const [currency] = useState<"MXN">("MXN");
-  const [eventId] = useState<string>(initialPayload?.eventId ?? "");
-  const [sessionDate] = useState<string | undefined>(initialPayload?.sessionDate);
-  const [sessionId] = useState<string | undefined>(initialPayload?.sessionId);
+  const { cart, setItems, markOrder, clear } = useCart();
+  const items = cart?.items ?? [];
+  const eventId = cart?.eventId ?? "";
+  const sessionDate = cart?.sessionDate;
+  const sessionId = cart?.sessionId;
+  const currency = "MXN";
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
 
   // Datos del evento (para la vista previa)
   const [event, setEvent] = useState<EventItem | null>(null);
+  // Al abrir: precios actuales y fuera los asientos que ya compró alguien más
   useEffect(() => {
     let alive = true;
     if (!eventId) return;
     (async () => {
       try {
         const ev = await getEvent(eventId);
-        if (alive) setEvent(ev);
+        const general = ev.admissionType === "general";
+        const taken = new Set(!general && sessionId ? await fetchBlockedSeats(eventId, sessionId) : []);
+        if (!alive) return;
+        setEvent(ev);
+        let lost = 0;
+        setItems((list) =>
+          list.map((it) => {
+            const keep = it.seatIds.map((s) => !taken.has(`${it.tableId}:${s}`));
+            lost += keep.filter((k) => !k).length;
+            const price = general
+              ? ev.generalAdmission?.price
+              : ev.pricing?.[it.zoneId === "VIP" ? "vip" : "oro"];
+            return {
+              ...it,
+              unitPrice: Number(price ?? it.unitPrice),
+              seatIds: it.seatIds.filter((_, i) => keep[i]),
+              seatLabels: it.seatLabels?.filter((_, i) => keep[i]),
+            };
+          })
+        );
+        if (lost) setNotice(`Quitamos ${lost} asiento(s) que ya no están disponibles.`);
       } catch {
-        /* si falla, seguimos sin preview */
+        /* sin conexión: el servidor vuelve a validar al pagar */
       }
     })();
     return () => {
       alive = false;
     };
-  }, [eventId]);
+  }, [eventId, sessionId, setItems]);
 
   // Método de pago
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("card");
 
   // Datos del comprador (los usamos sobre todo para pago en efectivo)
-  const [buyerName, setBuyerName] = useState<string>(initialPayload?.buyer?.name ?? "");
-  const [buyerPhone, setBuyerPhone] = useState<string>(initialPayload?.buyer?.phone ?? "");
-  const [buyerEmail, setBuyerEmail] = useState<string>(initialPayload?.buyer?.email ?? "");
+  const [buyerName, setBuyerName] = useState("");
+  const [buyerPhone, setBuyerPhone] = useState("");
+  const [buyerEmail, setBuyerEmail] = useState("");
 
   // Modal de efectivo
   const [showCashModal, setShowCashModal] = useState(false);
   const [cashGiven, setCashGiven] = useState<string>("");
 
-  // feePct aproximado a partir del payload inicial
-  const feePct = useMemo(() => {
-    if (!initialPayload || initialPayload.totals.subtotal <= 0) return 0;
-    return Math.round((initialPayload.totals.fees / initialPayload.totals.subtotal) * 100);
-  }, [initialPayload]);
-
-  // 2) Recalcular totales cuando cambian los items
   const totals = useMemo<CartTotals>(() => {
     const seatCount = items.reduce((acc, it) => acc + itemQty(it), 0);
     const subtotal = items.reduce((acc, it) => acc + itemQty(it) * it.unitPrice, 0);
-    const fees = feePct > 0 ? (subtotal * feePct) / 100 : 0;
+    const fees = (subtotal * FEE_PCT) / 100;
     return { seatCount, subtotal, fees, total: subtotal + fees };
-  }, [items, feePct]);
+  }, [items]);
 
   const totalToPay = totals.total || 0;
   const numericCashGiven = parseFloat(cashGiven || "0");
@@ -122,33 +107,19 @@ export default function CartPage() {
   const isCashEnough = numericCashGiven >= totalToPay;
   const isBuyerValid = buyerName.trim().length > 0;
 
-  // 3) Persistir cambios en sessionStorage (para sobrevivir recargas)
-  useEffect(() => {
-    const payload: CartPayload = {
-      eventId,
-      items,
-      totals,
-      sessionDate,
-      sessionId,
-      buyer: {
-        name: buyerName,
-        phone: buyerPhone,
-        email: buyerEmail,
-      },
-    };
-    sessionStorage.setItem(PENDING_KEY, JSON.stringify(payload));
-  }, [eventId, items, totals, sessionDate, buyerName, buyerPhone, buyerEmail]);
-
   // 4) Helpers de edición
   function removeSeat(tableId: string, seatId: string) {
     setItems((prev) =>
       prev
-        .map((it) =>
-          it.tableId === tableId
-            ? { ...it, seatIds: it.seatIds.filter((s) => s !== seatId) }
-            : it
-        )
-        .filter((it) => it.seatIds.length > 0)
+        .map((it) => {
+          if (it.tableId !== tableId) return it;
+          const keep = it.seatIds.map((s) => s !== seatId);
+          return {
+            ...it,
+            seatIds: it.seatIds.filter((_, i) => keep[i]),
+            seatLabels: it.seatLabels?.filter((_, i) => keep[i]),
+          };
+        })
     );
   }
 
@@ -159,14 +130,18 @@ export default function CartPage() {
   // Admisión general: cambiar cantidad de boletos de un item
   function updateQty(idx: number, nextQty: number) {
     setItems((prev) =>
-      prev
-        .map((it, i) => (i === idx ? { ...it, quantity: Math.max(0, nextQty) } : it))
-        .filter((it) => itemQty(it) > 0)
+      prev.map((it, i) => (i === idx ? { ...it, quantity: Math.max(0, nextQty) } : it))
     );
   }
 
   function clearAll() {
-    setItems([]);
+    if (window.confirm("¿Vaciar el carrito?")) clear();
+  }
+
+  // regresar a elegir: el mapa necesita la función; admisión general va al evento
+  function keepChoosing() {
+    if (event?.admissionType === "general") navigate(`/events/${eventId}`);
+    else navigate(`/event/${eventId}/seleccion`, { state: { sessionDate, sessionId } });
   }
 
   // 5) Acción principal: Ir a pagar (preflight -> create session)
@@ -175,7 +150,8 @@ async function handleCheckout(
   cashData?: { amountGiven: number; change: number },
   cashCustomer?: BuyerInfo
 ) {
-  if (!eventId || items.length === 0) return;
+  if (!eventId || items.length === 0 || busy) return;
+  setBusy(true);
 
   try {
     const bodyBase: any = {
@@ -199,14 +175,6 @@ async function handleCheckout(
       };
     }
 
-    console.log("checkout payload", {
-      eventId,
-      sessionDate,
-      sessionId,
-      paymentMethod: method,
-      items,
-      totals,
-    });
     // 1) Preflight: confirma totales en el servidor (centavos)
     const { data: pre } = await api.post("/checkout/preflight", bodyBase);
 
@@ -222,6 +190,7 @@ async function handleCheckout(
     // --------------------------
     if (method === "card") {
       if (data?.checkoutUrl) {
+        markOrder(data.orderId); // se vacía cuando el pago se confirme
         window.location.href = data.checkoutUrl;
         return;
       }
@@ -252,16 +221,14 @@ async function handleCheckout(
           },
         });
 
-        // Opcional: limpiar carrito
-        // sessionStorage.removeItem(PENDING_KEY);
-        // setItems([]);
+        clear();
         return;
       }
       alert("Se registró el pago en efectivo, pero no se recibió ID de orden.");
       return;
     }
   } catch (err: any) {
-    // 👇 aquí va el catch corregido (lo pongo completo abajo)
+    setBusy(false);
     if (err?.response?.status === 401) {
       navigate("/auth?tab=login", { state: { redirectTo: "/cart" }, replace: true });
       return;
@@ -270,15 +237,8 @@ async function handleCheckout(
       alert("El pago en efectivo solo está permitido para cuentas internas (taquilla/admin).");
       return;
     }
-    if (err?.response?.status === 409) {
-      const msg =
-        err?.response?.data?.message ||
-        "Algunos boletos ya no están disponibles. Vuelve a intentar.";
-      alert(msg);
-      return;
-    }
-    console.error(err);
-    alert("No se pudo iniciar el checkout.");
+    // los mensajes del servidor ya vienen redactados para el comprador
+    alert(err?.response?.data?.message || "No se pudo iniciar el pago. Inténtalo de nuevo.");
   }
 }
 
@@ -311,13 +271,13 @@ async function handleCheckout(
     handleCheckout("cash", { amountGiven, change }, customer);
   }
 
-  // 6) Si no hay payload/ítems, UI de vacío
-  if (!initialPayload && items.length === 0) {
+  if (items.length === 0) {
     return (
       <div className="cart">
         <div className="cart-backdrop" aria-hidden />
         <h1 className="cart__title">Carrito</h1>
-        <p className="cart__empty">Tu carrito está vacío. Vuelve a elegir tus boletos.</p>
+        {notice && <p className="cart__empty">{notice}</p>}
+        <p className="cart__empty">Tu carrito está vacío.</p>
         <Link to="/events" className="cart__empty-link">Ir a eventos →</Link>
       </div>
     );
@@ -330,14 +290,8 @@ async function handleCheckout(
       <div className="cart-backdrop" aria-hidden />
       <h1 className="cart__title">Carrito</h1>
 
-      {items.length === 0 ? (
-        <>
-          <p className="cart__empty">Tu carrito está vacío.</p>
-          <button className="cart-btn" onClick={() => navigate(`/event/${eventId}/seleccion`)}>
-            Volver a seleccionar asientos
-          </button>
-        </>
-      ) : (
+      {notice && <p className="cart__empty" role="status">{notice}</p>}
+
         <div className="cart-grid">
           <div className="cart-main">
             {/* Vista previa del evento */}
@@ -394,17 +348,17 @@ async function handleCheckout(
                     ) : (
                       <>
                         <div className="cart-item__title">
-                          {it.tableId} <span className="cart-item__sub">({it.zoneId})</span>
+                          Mesa {it.tableLabel ?? it.tableId} <span className="cart-item__sub">({it.zoneId})</span>
                         </div>
                         <div className="cart-seats">
-                          {it.seatIds.map((sid) => (
+                          {it.seatIds.map((sid, i) => (
                             <span
                               key={sid}
                               title="Quitar asiento"
                               className="cart-seat"
                               onClick={() => removeSeat(it.tableId, sid)}
                             >
-                              {sid}
+                              Asiento {it.seatLabels?.[i] ?? sid}
                               <svg width="12" height="12" viewBox="0 0 24 24" fill="none">
                                 <path d="M18 6L6 18M6 6l12 12" stroke="currentColor" strokeWidth="2" />
                               </svg>
@@ -433,7 +387,7 @@ async function handleCheckout(
           <div className="cart-totals">
             <div className="lbl">Subtotal</div>
             <div className="val">{money(totals.subtotal, currency)}</div>
-            <div className="lbl">Tarifa de servicio {feePct ? `(${feePct}%)` : ""}</div>
+            <div className="lbl">Tarifa de servicio ({FEE_PCT}%)</div>
             <div className="val">{money(totals.fees, currency)}</div>
             <hr />
             <div className="total-lbl">Total</div>
@@ -453,6 +407,7 @@ async function handleCheckout(
               />
               <span>Tarjeta / pago en línea</span>
             </label>
+            {isStaff && (
             <label>
               <input
                 type="radio"
@@ -463,6 +418,7 @@ async function handleCheckout(
               />
               <span>Pago en efectivo en taquilla</span>
             </label>
+            )}
 
             {paymentMethod === "cash" && (
               <p className="cart-pay__note">
@@ -474,7 +430,7 @@ async function handleCheckout(
 
           {/* Acciones */}
           <div className="cart-actions">
-            <button className="cart-btn" onClick={() => navigate(`/event/${eventId}/seleccion`)}>
+            <button className="cart-btn" onClick={keepChoosing}>
               Seguir seleccionando
             </button>
 
@@ -488,14 +444,13 @@ async function handleCheckout(
             <button
               className={`cart-btn cart-btn--pay ${isCash ? "is-cash" : ""}`}
               onClick={handlePayClick}
-              disabled={items.length === 0}
+              disabled={busy}
             >
-              {paymentMethod === "card" ? "Pagar ahora" : "Registrar pago en efectivo"}
+              {busy ? "Procesando…" : paymentMethod === "card" ? "Pagar ahora" : "Registrar pago en efectivo"}
             </button>
           </div>
           </aside>{/* /cart-side */}
         </div>
-      )}
 
       {/* MODAL PAGO EN EFECTIVO */}
       {showCashModal && (

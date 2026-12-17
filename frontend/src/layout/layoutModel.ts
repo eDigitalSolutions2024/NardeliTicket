@@ -62,8 +62,8 @@ export function tableShape(seats: number, style: SeatStyle) {
 }
 
 function viewBoxFor(tables: MapTable[], stage: Stage) {
-  const pad = 40;
-  const margin = SEAT_OUT + 20 + pad;
+  const pad = 24;
+  const margin = SEAT_OUT + 20 + pad; // la mesa + sus sillas + aire
   const minX = Math.min(stage.x - pad, ...tables.map((t) => t.cx - t.w / 2 - margin));
   const minY = Math.min(stage.y - pad, ...tables.map((t) => t.cy - t.h / 2 - margin));
   const maxX = Math.max(stage.x + stage.w + pad, ...tables.map((t) => t.cx + t.w / 2 + margin));

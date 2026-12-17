@@ -23,12 +23,20 @@ if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
+// La extensión sale del tipo permitido, nunca del nombre que manda el navegador
+const IMAGE_TYPES: Record<string, string> = {
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, uploadDir);
   },
   filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || ".jpg";
+    const ext = IMAGE_TYPES[file.mimetype];
     const base = Date.now() + "-" + Math.round(Math.random() * 1e9);
     cb(null, base + ext);
   },
@@ -37,7 +45,7 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   fileFilter: ((req, file, cb) => {
-    if (!file.mimetype.startsWith("image/")) {
+    if (!IMAGE_TYPES[file.mimetype]) {
       cb(null, false);
       return;
     }

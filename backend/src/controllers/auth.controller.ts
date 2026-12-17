@@ -34,8 +34,15 @@ function setRefreshCookie(res: Response, token: string) {
 /* --------------------------- REGISTER --------------------------- */
 export async function register(req: Request, res: Response) {
   const { name, email, password } = req.body || {};
-  if (!name || !email || !password) {
+  // solo texto: evita inyectar operadores de MongoDB
+  if (![name, email, password].every((v) => typeof v === "string" && v.trim())) {
     return res.status(400).json({ error: "Missing fields" });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 200 || name.length > 120) {
+    return res.status(400).json({ error: "Datos inválidos" });
+  }
+  if (password.length < 8 || password.length > 100) {
+    return res.status(400).json({ error: "La contraseña debe tener al menos 8 caracteres" });
   }
 
   const exists = await User.findOne({ email });
@@ -69,7 +76,9 @@ export async function register(req: Request, res: Response) {
 /* ----------------------------- LOGIN ---------------------------- */
 export async function login(req: Request, res: Response) {
   const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: "Missing fields" });
+  if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
+    return res.status(400).json({ error: "Missing fields" });
+  }
 
   const user = await User.findOne({ email, isActive: true });
   if (!user) return res.status(401).json({ error: "Invalid credentials" });
@@ -136,10 +145,16 @@ export async function refresh(req: Request, res: Response) {
     stored.revoked = true;
     await stored.save();
 
-    const accessToken = signAccessToken({ sub: payload.sub, role: payload.role });
+    // el rol se toma de la base: quitar permisos surte efecto de inmediato
+    const user = await User.findById(payload.sub);
+    if (!user || user.isActive === false) {
+      return res.status(401).json({ message: "Invalid refresh" });
+    }
+
+    const accessToken = signAccessToken({ sub: payload.sub, role: user.role });
     const { token: newRefresh, jti: newJti, expiresAt } = signRefreshToken({
       sub: payload.sub,
-      role: payload.role,
+      role: user.role,
     });
     await RefreshToken.create({ userId: payload.sub, jti: newJti, expiresAt, revoked: false });
 

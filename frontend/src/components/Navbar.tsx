@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useLocation } from "react-router-dom";
 import "./Navbar.css";
 import { useAuth } from "../auth/AuthProviders"; // ⬅️ usa el provider nuevo
+import { useCart, cartCount as countOf } from "../store/useCartStore";
 import logoWhite from "../assets/nardeli-mark-white.png";
 
 const BRAND = "NardeliTicket";
@@ -15,7 +16,7 @@ export default function Navbar() {
   const navigate = useNavigate();
   const qFromUrl = useQueryParam("q");
   const [query, setQuery] = useState(qFromUrl);
-  const [cartCount, setCartCount] = useState<number>(0);
+  const cartCount = useCart((s) => countOf(s.cart));
   const [menuOpen, setMenuOpen] = useState(false);
 
   // ✅ estado de sesión desde el AuthProvider
@@ -35,20 +36,6 @@ export default function Navbar() {
 
   // Sync q from URL → input
   useEffect(() => setQuery(qFromUrl), [qFromUrl]);
-
-  // Demo cart count
-  useEffect(() => {
-    const n = Number(localStorage.getItem("cartCount") || "0");
-    setCartCount(Number.isFinite(n) ? n : 0);
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === "cartCount") {
-        const v = Number(e.newValue || "0");
-        setCartCount(Number.isFinite(v) ? v : 0);
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
 
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,7 +81,7 @@ export default function Navbar() {
 
         <div className="nv__right">
                   <Link to="/cart" className="nv__cart" aria-label={`Carrito con ${cartCount} artículos`}>
-                    🛒<span className="nv__badge">{cartCount}</span>
+                    🛒{cartCount > 0 && <span className="nv__badge">{cartCount}</span>}
                   </Link>
 
                   {user ? (

@@ -1,6 +1,7 @@
 import Order from "../models/Order";
 import SeatHold from "../models/SeatHold";
 import { nanoid } from "nanoid";
+import { checkSoldSeats } from "./soldSeats";
 
 /**
  * Emite los boletos de una orden (asientos o admisión general).
@@ -68,10 +69,17 @@ export async function fulfillPaidOrder(
   ];
   await order.save();
 
+  // expiresAt: null es indispensable: si no, MongoDB borra el asiento vendido
   await SeatHold.updateMany(
     { orderId, status: { $in: ["active", "attached_to_order"] } },
-    { $set: { status: "sold" } }
+    { $set: { status: "sold", expiresAt: null } }
   );
+
+  // red de seguridad por si el apartado se perdió antes de confirmarse el pago
+  const { conflicts } = await checkSoldSeats(order, true);
+  if (conflicts.length) {
+    console.error(`🚨 ASIENTO DUPLICADO en orden ${orderId}, revisar y reembolsar: ${conflicts.join(", ")}`);
+  }
 
   return true;
 }

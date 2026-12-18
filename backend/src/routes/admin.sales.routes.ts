@@ -70,7 +70,8 @@ router.post("/upload-event-image", requireAuth, requireAdmin, upload.single("fil
     // ⬅️ IMPORTANTE: usar SIEMPRE el host del backend
     const baseUrl = `${req.protocol}://${req.get("host")}`; // http://localhost:4000
 
-    const url = `${baseUrl}/uploads/events/${req.file.filename}`;
+    // sin extensión: nginx no la intercepta (ver /api/media en app.ts)
+    const url = `${baseUrl}/api/media/events/${req.file.filename.replace(/\.[^.]+$/, "")}`;
 
     return res.json({ url });
   } catch (err) {

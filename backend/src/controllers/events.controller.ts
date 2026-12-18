@@ -33,6 +33,12 @@ function normalizeGeneralAdmission(input: any) {
 const isAdmin = (req: Request) => (req as any).user?.role === "admin";
 
 /** GET /api/events */
+/** `.../uploads/events/x.jpg` → `.../api/media/events/x` (ver app.ts) */
+export function publicImageUrl<T>(url: T): T {
+  if (typeof url !== "string") return url;
+  return url.replace(/\/uploads\/events\/([\w-]+)\.(?:jpe?g|png|webp|gif)$/i, "/api/media/events/$1") as unknown as T;
+}
+
 export async function listEvents(req: Request, res: Response) {
   const q = String(req.query.q ?? "").slice(0, 80);
   const city = String(req.query.city ?? "Todos");
@@ -53,7 +59,7 @@ export async function listEvents(req: Request, res: Response) {
   }
 
   const events = await Event.find(filter).sort({ "sessions.date": 1 }).lean();
-  res.json(events);
+  res.json(events.map((e: any) => ({ ...e, imageUrl: publicImageUrl(e.imageUrl) })));
 }
 
 /** GET /api/events/:id */
@@ -63,7 +69,7 @@ export async function getEvent(req: Request, res: Response) {
   if (!ev || (ev.status !== "published" && !isAdmin(req))) {
     return res.status(404).json({ error: "Event not found" });
   }
-  res.json(ev);
+  res.json({ ...ev, imageUrl: publicImageUrl((ev as any).imageUrl) });
 }
 
 /** POST /api/events */

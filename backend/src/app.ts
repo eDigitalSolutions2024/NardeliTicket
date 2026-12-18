@@ -1,4 +1,5 @@
 // src/app.ts
+import fs from "fs";
 import path from "path";
 import express from "express";
 import cors from "cors";
@@ -84,6 +85,22 @@ app.use(
   "/uploads",
   express.static(path.join(__dirname, "..", "uploads"))
 );
+
+// Imágenes de eventos SIN extensión en la URL: algunos proxies (nginx) atienden
+// cualquier `.jpg/.png` por su cuenta y nunca llegan aquí; sin extensión sí llegan.
+const EVENT_IMG_DIR = path.join(__dirname, "..", "uploads", "events");
+app.get("/api/media/events/:name", (req, res) => {
+  const name = String(req.params.name);
+  if (!/^[\w-]{1,80}$/.test(name)) return res.status(404).end();
+  let file: string | undefined;
+  try {
+    file = fs.readdirSync(EVENT_IMG_DIR).find((f) => /\.(jpe?g|png|webp|gif)$/i.test(f) && f.replace(/\.[^.]+$/, "") === name);
+  } catch {}
+  if (!file) return res.status(404).end();
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  res.sendFile(path.join(EVENT_IMG_DIR, file));
+});
 
 /** 8) Healthcheck */
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
